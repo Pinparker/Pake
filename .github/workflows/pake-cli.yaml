@@ -28,11 +28,11 @@ on:
       width:
         description: "Window width (px)"
         required: false
-        default: "1200"
+        default: "3800"
       height:
         description: "Window height (px)"
         required: false
-        default: "780"
+        default: "1900"
       min_width:
         description: "Minimum window width (px)"
         required: false
