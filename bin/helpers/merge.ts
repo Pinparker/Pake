@@ -4,6 +4,7 @@ import fsExtra from 'fs-extra';
 import combineFiles from '@/utils/combine';
 import logger from '@/options/logger';
 import {
+  generateSafeFilename,
   generateIdentifierSafeName,
   getSafeAppName,
   generateLinuxPackageName,
@@ -15,19 +16,8 @@ import {
   TauriPlatform,
   WindowConfig,
 } from '@/types';
-import {
-  tauriConfigDirectory,
-  npmDirectory,
-  packageDirectory,
-} from '@/utils/dir';
-import { PakeError } from '@/utils/error';
-import { LINUX_TARGET_TYPES, resolveLinuxBundleTargets } from '@/utils/targets';
-import { validateInjectInput } from '@/utils/validate';
-import {
-  applyDarwinIconComposerPackage,
-  iconPathExtension,
-  isMacOSIconComposerPackage,
-} from '@/helpers/icon-composer';
+import { tauriConfigDirectory, npmDirectory } from '@/utils/dir';
+import { LINUX_TARGET_TYPES } from '@/utils/targets';
 
 /**
  * Pure transform from CLI options to the window-config slice that gets
@@ -43,10 +33,6 @@ export function buildWindowConfigOverrides(
   const platformHideOnClose = options.hideOnClose ?? platform === 'darwin';
   const platformHideTitleBar =
     platform === 'darwin' ? options.hideTitleBar : false;
-  const platformNavigationButtons =
-    platform === 'darwin' ? Boolean(options.navigationButtons) : false;
-  const platformHideWindowDecorations =
-    platform !== 'darwin' ? options.hideWindowDecorations : false;
   return {
     width: options.width,
     height: options.height,
@@ -54,18 +40,15 @@ export function buildWindowConfigOverrides(
     maximize: options.maximize,
     resizable: options.resizable ?? true,
     hide_title_bar: platformHideTitleBar,
-    navigation_buttons: platformNavigationButtons,
-    hide_window_decorations: platformHideWindowDecorations,
     activation_shortcut: options.activationShortcut,
     always_on_top: options.alwaysOnTop,
     dark_mode: options.darkMode,
     disabled_web_shortcuts: options.disabledWebShortcuts,
     hide_on_close: platformHideOnClose,
     incognito: options.incognito,
-    restore_last_url: options.restoreLastUrl,
-    password_autosave: options.passwordAutosave,
     title: options.title,
     enable_wasm: options.wasm,
+    enable_drag_drop: options.enableDragDrop,
     start_to_tray: options.startToTray && options.showSystemTray,
     force_internal_navigation: options.forceInternalNavigation,
     internal_url_regex: options.internalUrlRegex,
@@ -120,178 +103,40 @@ async function copyTemplateConfigs(): Promise<void> {
   );
 }
 
-// Replace the CLI's own dist/ with the user's static files while keeping the
-// build artifacts (cli.js) the packaged app does not need but the CLI does.
-// dist_bak always holds the ORIGINAL package dist: once it exists, later
-// stagings must not overwrite it with a previous user tree, or the original
-// files would be unrecoverable across repeated local builds.
-async function stageLocalTree(sourceDir: string): Promise<void> {
-  const distDir = path.join(npmDirectory, 'dist');
-  const distBakDir = path.join(npmDirectory, 'dist_bak');
-
-  // Resolve symlinked input up front: staging must produce a real copy, or
-  // the cli.js copy-back below would write through the link into the user's
-  // own directory.
-  const resolvedSource = await fsExtra.realpath(sourceDir);
-  const resolvedPackage = await fsExtra
-    .realpath(npmDirectory)
-    .catch(() => path.resolve(npmDirectory));
-  const installedPackage = await fsExtra.realpath(packageDirectory);
-  const packageDist = path.join(resolvedPackage, 'dist');
-  if (
-    resolvedSource === installedPackage ||
-    installedPackage.startsWith(resolvedSource + path.sep) ||
-    resolvedSource === resolvedPackage ||
-    resolvedPackage.startsWith(resolvedSource + path.sep) ||
-    resolvedSource === packageDist ||
-    resolvedSource.startsWith(packageDist + path.sep)
-  ) {
-    throw new PakeError(
-      `Local input "${sourceDir}" contains the Pake CLI installation itself.`,
-      {
-        code: 'INVALID_INPUT',
-        hint: 'Point Pake at your built output directory, not at a directory containing pake-cli.',
-      },
-    );
-  }
-
-  try {
-    if (await fsExtra.pathExists(distBakDir)) {
-      fsExtra.removeSync(distDir);
-    } else {
-      fsExtra.moveSync(distDir, distBakDir);
-    }
-    fsExtra.copySync(resolvedSource, distDir, {
-      overwrite: true,
-      dereference: true,
-    });
-
-    const filesToCopyBack = ['cli.js'];
-    await Promise.all(
-      filesToCopyBack.map((file) =>
-        fsExtra.copy(path.join(distBakDir, file), path.join(distDir, file)),
-      ),
-    );
-  } catch (error) {
-    // Never leave the package without its own dist/: cli.js lives there and
-    // every later `pake` invocation would fail until a manual reinstall.
-    restoreLocalTree();
-    throw error;
-  }
-}
-
-// Put the package's original dist/ back once a local-input run is over (or
-// failed). Tauri bakes `frontendDist: ../dist` into every binary, so a stale
-// staged tree would leak this user's files into the next app built from the
-// same install. Safe to call on any run: a present dist_bak always holds the
-// original package dist, including one stranded by an older crashed run.
-export function restoreLocalTree(): void {
-  const distDir = path.join(npmDirectory, 'dist');
-  const distBakDir = path.join(npmDirectory, 'dist_bak');
-  if (!fsExtra.pathExistsSync(distBakDir)) {
-    return;
-  }
-  try {
-    fsExtra.removeSync(distDir);
-    fsExtra.moveSync(distBakDir, distDir);
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    logger.warn(
-      `Failed to restore the CLI's original dist/ from dist_bak: ${detail}`,
-    );
-  }
-}
-
-// Exported for unit tests (web fallback and directory entry guard).
-export async function handleLocalFile(
+async function handleLocalFile(
   url: string,
   useLocalFile: boolean,
   tauriConf: PakeTauriConfig,
 ): Promise<void> {
   const pathExists = await fsExtra.pathExists(url);
-  if (!pathExists) {
-    tauriConf.pake.windows[0].url_type = 'web';
-    return;
-  }
+  if (pathExists) {
+    logger.warn('✼ Your input might be a local file.');
 
-  const stat = await fsExtra.stat(url);
+    const fileName = path.basename(url);
+    const dirName = path.dirname(url);
+    const distDir = path.join(npmDirectory, 'dist');
+    const distBakDir = path.join(npmDirectory, 'dist_bak');
 
-  if (stat.isDirectory()) {
-    // A directory of static web assets (e.g. a generated dist/): the whole
-    // tree is packaged and the app entry is its root index.html.
-    const entryFile = 'index.html';
-    if (!(await fsExtra.pathExists(path.join(url, entryFile)))) {
-      throw new PakeError(
-        `Local directory "${url}" has no ${entryFile} at its root.`,
-        {
-          code: 'INVALID_INPUT',
-          hint: 'Point Pake at the built output directory that contains index.html.',
-        },
+    if (!useLocalFile) {
+      const urlPath = path.join(distDir, fileName);
+      await fsExtra.copy(url, urlPath);
+    } else {
+      fsExtra.moveSync(distDir, distBakDir, { overwrite: true });
+      fsExtra.copySync(dirName, distDir, { overwrite: true });
+
+      const filesToCopyBack = ['cli.js'];
+      await Promise.all(
+        filesToCopyBack.map((file) =>
+          fsExtra.copy(path.join(distBakDir, file), path.join(distDir, file)),
+        ),
       );
     }
-    logger.info(`✺ Packaging local directory: ${url}`);
-    await stageLocalTree(url);
-    tauriConf.pake.windows[0].url = entryFile;
+
+    tauriConf.pake.windows[0].url = fileName;
     tauriConf.pake.windows[0].url_type = 'local';
-    return;
-  }
-
-  logger.info(`✺ Packaging local file: ${url}`);
-
-  const fileName = path.basename(url);
-  const distDir = path.join(npmDirectory, 'dist');
-
-  if (!useLocalFile) {
-    // Back up the original dist first, as stageLocalTree does, so
-    // restoreLocalTree can take this file out again after the run.
-    const distBakDir = path.join(npmDirectory, 'dist_bak');
-    if (!(await fsExtra.pathExists(distBakDir))) {
-      await fsExtra.copy(distDir, distBakDir);
-    }
-    await fsExtra.copy(url, path.join(distDir, fileName));
   } else {
-    await stageLocalTree(path.dirname(url));
+    tauriConf.pake.windows[0].url_type = 'web';
   }
-
-  tauriConf.pake.windows[0].url = fileName;
-  tauriConf.pake.windows[0].url_type = 'local';
-}
-
-export function buildLinuxDesktopContent(
-  name: string,
-  title: string | undefined,
-  linuxBinaryName: string,
-): string {
-  const chineseName = title && /[\u4e00-\u9fa5]/.test(title) ? title : null;
-
-  return `[Desktop Entry]
-Version=1.0
-Type=Application
-Name=${name}
-${chineseName ? `Name[zh_CN]=${chineseName}` : ''}
-Comment=${name}
-Exec=${linuxBinaryName}
-Icon=${linuxBinaryName}
-Categories=Network;WebBrowser;Utility;
-MimeType=text/html;text/xml;application/xhtml_xml;
-StartupNotify=true
-StartupWMClass=${linuxBinaryName}
-Terminal=false
-`;
-}
-
-// Tauri always writes its own desktop entry into deb and rpm payloads, so
-// shipping Pake's entry as an extra file left two launchers in the app menu.
-// Rendering Pake's content through that single entry keeps exactly one.
-export function applyLinuxDesktopTemplate(
-  linuxBundle: NonNullable<PakeTauriConfig['bundle']['linux']>,
-  templatePath: string,
-): void {
-  linuxBundle.deb.desktopTemplate = templatePath;
-  if (!linuxBundle.rpm) {
-    linuxBundle.rpm = {};
-  }
-  linuxBundle.rpm.desktopTemplate = templatePath;
 }
 
 async function mergeLinuxConfig(
@@ -310,124 +155,60 @@ async function mergeLinuxConfig(
 
   const linuxName = generateLinuxPackageName(name);
   const desktopFileName = `com.pake.${linuxName}.desktop`;
-  const desktopContent = buildLinuxDesktopContent(
-    name,
-    options.title,
-    linuxBinaryName,
-  );
+  const iconName = `${linuxName}_512`;
+  const { title } = options;
+
+  const chineseName = title && /[\u4e00-\u9fa5]/.test(title) ? title : null;
+  const desktopContent = `[Desktop Entry]
+Version=1.0
+Type=Application
+Name=${name}
+${chineseName ? `Name[zh_CN]=${chineseName}` : ''}
+Comment=${name}
+Exec=${linuxBinaryName}
+Icon=${iconName}
+Categories=Network;WebBrowser;Utility;
+MimeType=text/html;text/xml;application/xhtml_xml;
+StartupNotify=true
+Terminal=false
+`;
 
   const srcAssetsDir = path.join(npmDirectory, 'src-tauri/assets');
   const srcDesktopFilePath = path.join(srcAssetsDir, desktopFileName);
   await fsExtra.ensureDir(srcAssetsDir);
   await fsExtra.writeFile(srcDesktopFilePath, desktopContent);
 
-  applyLinuxDesktopTemplate(linuxBundle, `assets/${desktopFileName}`);
+  const desktopInstallPath = `/usr/share/applications/${desktopFileName}`;
+  linuxBundle.deb.files = {
+    [desktopInstallPath]: `assets/${desktopFileName}`,
+  };
 
-  // options.targets reaches here already stripped of any -arm64 suffix by the
-  // LinuxBuilder constructor, and may carry several comma-separated formats
-  // (e.g. the distro-aware default "deb,appimage"). Validate the parsed list
-  // rather than string-matching the whole value, so a valid multi-target
-  // default no longer trips the "must be one of ..." warning on every build.
-  const { bundleTargets, hasValidTarget } = resolveLinuxBundleTargets(
-    options.targets,
-  );
+  if (!linuxBundle.rpm) {
+    linuxBundle.rpm = {};
+  }
+  linuxBundle.rpm.files = {
+    [desktopInstallPath]: `assets/${desktopFileName}`,
+  };
 
-  if (hasValidTarget) {
-    tauriConf.bundle.targets = bundleTargets;
+  const validTargets = [
+    ...LINUX_TARGET_TYPES,
+    ...LINUX_TARGET_TYPES.map((target) => `${target}-arm64`),
+  ];
+  const baseTarget = options.targets.includes('-arm64')
+    ? options.targets.replace('-arm64', '')
+    : options.targets;
+
+  if (validTargets.includes(options.targets)) {
+    // zst is repacked from the deb payload, so Tauri itself bundles a deb.
+    tauriConf.bundle.targets = [baseTarget === 'zst' ? 'deb' : baseTarget];
   } else {
     logger.warn(
-      `✼ The target must be one of ${LINUX_TARGET_TYPES.join(', ')}, the default 'deb' will be used.`,
+      `✼ The target must be one of ${validTargets.join(', ')}, the default 'deb' will be used.`,
     );
   }
 }
 
-export async function resolveSystemTrayIconPath(
-  systemTrayIcon: string,
-  defaultTrayIconPath: string,
-  safeAppName: string,
-  iconOutputDir = path.join(npmDirectory, 'src-tauri/png'),
-): Promise<string> {
-  if (systemTrayIcon.length === 0) {
-    return defaultTrayIconPath;
-  }
-
-  try {
-    const iconExt = path.extname(systemTrayIcon).toLowerCase();
-    if (iconExt !== '.png' && iconExt !== '.ico') {
-      logger.warn(
-        `✼ System tray icon must be .ico or .png, but you provided ${iconExt}.`,
-      );
-      logger.warn(`✼ Default system tray icon will be used.`);
-      return defaultTrayIconPath;
-    }
-
-    if (!(await fsExtra.pathExists(systemTrayIcon))) {
-      logger.warn(`✼ System tray icon "${systemTrayIcon}" was not found.`);
-      logger.warn(`✼ Default system tray icon will be used.`);
-      return defaultTrayIconPath;
-    }
-
-    const trayIconPath = `png/${safeAppName}${iconExt}`;
-    const trayIcoPath = path.join(iconOutputDir, `${safeAppName}${iconExt}`);
-    await fsExtra.copy(systemTrayIcon, trayIcoPath);
-    return trayIconPath;
-  } catch (err) {
-    logger.warn(
-      `✼ Failed to apply system tray icon "${systemTrayIcon}": ${err instanceof Error ? err.message : String(err)}`,
-    );
-    logger.warn(`✼ Default system tray icon will remain unchanged.`);
-    return defaultTrayIconPath;
-  }
-}
-
-async function mergeMacOSTrayIcon(
-  options: PakeAppOptions,
-  tauriConf: PakeTauriConfig,
-): Promise<void> {
-  // The packaged app's default uses Tauri's built-in icon.
-  tauriConf.pake.system_tray_path = '';
-  delete tauriConf.pake.system_tray_resource;
-
-  const manifestPath = path.join(tauriConfigDirectory, 'tray-icon.json');
-  const source = options.systemTrayIcon;
-  if (!source) {
-    await fsExtra.outputJSON(manifestPath, null);
-    return;
-  }
-
-  const extension = path.extname(source).toLowerCase();
-  if (extension !== '.png' && extension !== '.ico') {
-    throw new PakeError(
-      `System tray icon "${source}" must be a PNG or ICO file.`,
-      { code: 'INVALID_INPUT' },
-    );
-  }
-
-  const resource = `png/pake-tray-icon/tray${extension}`;
-  const staged = path.join(npmDirectory, 'src-tauri', resource);
-  try {
-    if (!(await fsExtra.stat(source)).isFile()) {
-      throw new Error('expected a regular file');
-    }
-    await fsExtra.ensureDir(path.dirname(staged));
-    await fsExtra.copyFile(source, staged);
-  } catch (error) {
-    throw new PakeError(
-      `Could not read system tray icon "${source}": ${error instanceof Error ? error.message : String(error)}`,
-      { code: 'INVALID_INPUT' },
-    );
-  }
-
-  // Cargo decodes the exact bytes staged for the bundler. The manifest stays
-  // in the build workspace, including the original path used in diagnostics.
-  await fsExtra.outputJSON(manifestPath, { source, resource });
-  if (options.showSystemTray) {
-    (tauriConf.bundle.resources ??= []).push(resource);
-    tauriConf.pake.system_tray_resource = resource;
-  }
-}
-
-export async function mergeIcons(
+async function mergeIcons(
   options: PakeAppOptions,
   name: string,
   tauriConf: PakeTauriConfig,
@@ -451,7 +232,7 @@ export async function mergeIcons(
       fileExt: '.icns',
       path: `icons/${safeAppName}.icns`,
       defaultIcon: 'icons/icon.icns',
-      message: 'macOS icon must be .icns or an Icon Composer .icon package.',
+      message: 'macOS icon must be .icns type.',
     },
   };
 
@@ -462,68 +243,39 @@ export async function mergeIcons(
 
   if (exists) {
     let updateIconPath = true;
-    let composerIconApplied = false;
-    const customIconExt = iconPathExtension(resolvedIconPath);
+    const customIconExt = path.extname(resolvedIconPath).toLowerCase();
 
-    if (platform === 'darwin' && customIconExt === '.icon') {
-      if (!(await isMacOSIconComposerPackage(resolvedIconPath))) {
-        updateIconPath = false;
-        logger.warn(
-          `✼ macOS .icon must be an Icon Composer package (a directory containing icon.json), but you gave ${resolvedIconPath}`,
-        );
-        tauriConf.bundle.icon = [iconInfo.defaultIcon];
-      } else {
-        const destIconsDir = path.join(npmDirectory, 'src-tauri/icons');
-        const defaultIcnsPath = path.join(
-          npmDirectory,
-          'src-tauri',
-          iconInfo.defaultIcon,
-        );
-        const { bundleIcon } = await applyDarwinIconComposerPackage({
-          sourceIconPath: resolvedIconPath,
-          destIconsDir,
-          safeAppName,
-          defaultIcnsPath,
-        });
-        tauriConf.bundle.icon = bundleIcon;
-        // On macOS, Tauri copies bundle.icon entries directly into
-        // Contents/Resources/ for CFBundleIconFile / Assets.car, and nothing at
-        // runtime reads Contents/Resources/icons/<app>.icns (#1468).
-        composerIconApplied = true;
-      }
-    } else if (customIconExt !== iconInfo.fileExt) {
+    if (customIconExt !== iconInfo.fileExt) {
       updateIconPath = false;
       logger.warn(`✼ ${iconInfo.message}, but you give ${customIconExt}`);
       tauriConf.bundle.icon = [iconInfo.defaultIcon];
     } else {
       const iconPath = path.join(npmDirectory, 'src-tauri/', iconInfo.path);
-      if (platform !== 'darwin') {
-        tauriConf.bundle.resources = [iconInfo.path];
-      }
+      tauriConf.bundle.resources = [iconInfo.path];
 
       const absoluteDestPath = path.resolve(iconPath);
       if (resolvedIconPath !== absoluteDestPath) {
         try {
           await fsExtra.copy(resolvedIconPath, iconPath);
         } catch (error) {
-          if (!(
-            error instanceof Error &&
-            error.message.includes(
-              'Source and destination must not be the same',
+          if (
+            !(
+              error instanceof Error &&
+              error.message.includes(
+                'Source and destination must not be the same',
+              )
             )
-          )) {
+          ) {
             throw error;
           }
         }
       }
     }
 
-    if (!composerIconApplied) {
-      if (updateIconPath) {
-        tauriConf.bundle.icon = [iconInfo.path];
-      } else {
-        logger.warn(`✼ Icon will remain as default.`);
-      }
+    if (updateIconPath) {
+      tauriConf.bundle.icon = [iconInfo.path];
+    } else {
+      logger.warn(`✼ Icon will remain as default.`);
     }
   } else {
     logger.warn(
@@ -532,15 +284,35 @@ export async function mergeIcons(
     tauriConf.bundle.icon = [iconInfo.defaultIcon];
   }
 
-  if (platform === 'darwin') {
-    await mergeMacOSTrayIcon(options, tauriConf);
-  } else {
-    tauriConf.pake.system_tray_path = await resolveSystemTrayIconPath(
-      options.systemTrayIcon,
-      tauriConf.bundle.icon![0],
-      safeAppName,
-    );
+  // Set tray icon path.
+  let trayIconPath =
+    platform === 'darwin' ? 'png/icon_512.png' : tauriConf.bundle.icon![0];
+  if (options.systemTrayIcon.length > 0) {
+    try {
+      await fsExtra.pathExists(options.systemTrayIcon);
+      const iconExt = path.extname(options.systemTrayIcon).toLowerCase();
+      if (iconExt === '.png' || iconExt === '.ico') {
+        const trayIcoPath = path.join(
+          npmDirectory,
+          `src-tauri/png/${safeAppName}${iconExt}`,
+        );
+        trayIconPath = `png/${safeAppName}${iconExt}`;
+        await fsExtra.copy(options.systemTrayIcon, trayIcoPath);
+      } else {
+        logger.warn(
+          `✼ System tray icon must be .ico or .png, but you provided ${iconExt}.`,
+        );
+        logger.warn(`✼ Default system tray icon will be used.`);
+      }
+    } catch (err) {
+      logger.warn(
+        `✼ Failed to apply system tray icon "${options.systemTrayIcon}": ${err instanceof Error ? err.message : String(err)}`,
+      );
+      logger.warn(`✼ Default system tray icon will remain unchanged.`);
+    }
   }
+
+  tauriConf.pake.system_tray_path = trayIconPath;
   delete tauriConf.app.trayIcon;
 }
 
@@ -548,17 +320,22 @@ async function injectCustomCode(
   options: PakeAppOptions,
   tauriConf: PakeTauriConfig,
 ): Promise<void> {
-  const { inject, proxyUrl, basicAuth, multiInstance, multiWindow, wasm } =
-    options;
+  const { inject, proxyUrl, multiInstance, multiWindow, wasm } = options;
   const injectFilePath = path.join(
     npmDirectory,
     'src-tauri/src/inject/custom.js',
   );
 
   if (inject?.length > 0) {
-    const injectArray = validateInjectInput(
-      Array.isArray(inject) ? inject : [inject],
-    );
+    const injectArray = Array.isArray(inject) ? inject : [inject];
+    if (
+      !injectArray.every(
+        (item) => item.endsWith('.css') || item.endsWith('.js'),
+      )
+    ) {
+      logger.error('The injected file must be in either CSS or JS format.');
+      return;
+    }
     const files = injectArray.map((filepath) =>
       path.isAbsolute(filepath) ? filepath : path.join(process.cwd(), filepath),
     );
@@ -570,8 +347,6 @@ async function injectCustomCode(
   }
 
   tauriConf.pake.proxy_url = proxyUrl || '';
-  tauriConf.pake.download_dir = options.downloadDir || '';
-  tauriConf.pake.basic_auth = basicAuth;
   tauriConf.pake.multi_instance = multiInstance;
   tauriConf.pake.multi_window = multiWindow;
 
@@ -660,6 +435,7 @@ export async function mergeConfig(
     identifier,
     name = 'pake-app',
     installerLanguage,
+    wasm,
     camera,
     microphone,
   } = options;
@@ -668,16 +444,6 @@ export async function mergeConfig(
   if (options.hideTitleBar && platform !== 'darwin') {
     logger.warn(
       '✼ --hide-title-bar is only supported on macOS and will be ignored on this platform.',
-    );
-  }
-  if (options.navigationButtons && platform !== 'darwin') {
-    logger.warn(
-      '✼ --navigation-buttons is only supported on macOS and will be ignored on this platform.',
-    );
-  }
-  if (options.hideWindowDecorations && platform === 'darwin') {
-    logger.warn(
-      '✼ --hide-window-decorations is only supported on Windows and Linux and will be ignored on this platform.',
     );
   }
   const tauriConfWindowOptions = buildWindowConfigOverrides(options, platform);

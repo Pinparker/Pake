@@ -1,5 +1,14 @@
 [
   {
+    "name": "wechat",
+    "title": "WeChat",
+    "name_zh": "微信",
+    "url": "https://wx.qq.com/",
+    "incognito": true,
+    "width": 1000,
+    "height": 720
+  },
+  {
     "name": "deepseek",
     "title": "DeepSeek",
     "name_zh": "DeepSeek",
@@ -22,12 +31,6 @@
     "title": "Excalidraw",
     "name_zh": "Excalidraw",
     "url": "https://excalidraw.com/"
-  },
-  {
-    "name": "notion",
-    "title": "Notion",
-    "name_zh": "Notion",
-    "url": "https://app.notion.com"
   },
   {
     "name": "programmusic",

@@ -10,13 +10,6 @@ inputs:
       - rust: Rust only (toolchain + targets)
     required: false
     default: "build"
-  rust-cache-save:
-    description: |
-      Whether this job may save the shared Rust cache. Jobs that do not compile
-      the Tauri app must pass "false": the first save wins the key, and a
-      target without compiled artifacts would be restored as a full match.
-    required: false
-    default: "true"
 
 outputs:
   setup-complete:
@@ -58,14 +51,14 @@ runs:
     # Node.js Environment Setup
     - name: Install pnpm
       if: env.SETUP_NODE == 'true'
-      uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+      uses: pnpm/action-setup@v4
       with:
         version: "10.26.2"
         run_install: false
 
     - name: Setup Node.js
       if: env.SETUP_NODE == 'true'
-      uses: actions/setup-node@v6
+      uses: actions/setup-node@v4
       with:
         node-version: "22"
         cache: pnpm
@@ -78,21 +71,21 @@ runs:
     # Rust Environment Setup
     - name: Setup Rust for Linux
       if: env.SETUP_RUST == 'true' && runner.os == 'Linux'
-      uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
+      uses: dtolnay/rust-toolchain@stable
       with:
         toolchain: stable
         target: x86_64-unknown-linux-gnu
 
     - name: Setup Rust for Windows
       if: env.SETUP_RUST == 'true' && runner.os == 'Windows'
-      uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
+      uses: dtolnay/rust-toolchain@stable
       with:
-        toolchain: ${{ runner.arch == 'ARM64' && 'stable-aarch64-pc-windows-msvc' || 'stable-x86_64-msvc' }}
-        target: ${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
+        toolchain: stable-x86_64-msvc
+        target: x86_64-pc-windows-msvc
 
     - name: Setup Rust for macOS
       if: env.SETUP_RUST == 'true' && runner.os == 'macOS'
-      uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
+      uses: dtolnay/rust-toolchain@stable
       with:
         toolchain: stable
 
@@ -106,7 +99,7 @@ runs:
     # System Dependencies
     - name: Install Ubuntu dependencies
       if: env.SETUP_SYSTEM == 'true' && runner.os == 'Linux'
-      uses: awalsh128/cache-apt-pkgs-action@5902b33ae29014e6ca012c5d8025d4346556bd40 # v1.4.3
+      uses: awalsh128/cache-apt-pkgs-action@v1.4.3
       with:
         packages: >
           libdbus-1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libwebkit2gtk-4.1-dev
@@ -127,21 +120,20 @@ runs:
       uses: actions/cache@v4
       id: wix-cache
       with:
-        path: C:\wix311
-        key: windows-wix-3.11.2-binaries
+        path: C:\Program Files (x86)\WiX Toolset v3.11
+        key: windows-wix-3.11.2
 
     - name: Install WIX Toolset
       if: env.SETUP_SYSTEM == 'true' && runner.os == 'Windows' && steps.wix-cache.outputs.cache-hit != 'true'
       shell: powershell
       run: |
         try {
-          # Portable WiX v3.11.2 binaries work on both x64 and ARM64 (WoW64)
-          Invoke-WebRequest -Uri "https://github.com/wixtoolset/wix3/releases/download/wix3112rtm/wix311-binaries.zip" -OutFile "wix311.zip"
-          Expand-Archive -Path "wix311.zip" -DestinationPath "C:\wix311" -Force
-          Remove-Item -Path "wix311.zip" -Force
+          # Download and install WIX Toolset v3.11
+          Invoke-WebRequest -Uri "https://github.com/wixtoolset/wix3/releases/download/wix3112rtm/wix311.exe" -OutFile "wix311.exe"
+          Start-Process -FilePath "wix311.exe" -ArgumentList "/quiet" -Wait
           Write-Host "✅ WIX Toolset installed successfully"
         } catch {
-          Write-Error "Failed to setup WiX Toolset: $($_.Exception.Message)"
+          Write-Error "Failed to install WIX Toolset: $($_.Exception.Message)"
           exit 1
         }
 
@@ -149,16 +141,26 @@ runs:
       if: env.SETUP_SYSTEM == 'true' && runner.os == 'Windows'
       shell: powershell
       run: |
-        if (Test-Path "C:\wix311") {
-          Add-Content -Path $env:GITHUB_PATH -Value "C:\wix311"
+        $wixPath = "${env:ProgramFiles(x86)}\WiX Toolset v3.11\bin"
+        if (Test-Path $wixPath) {
+          echo $wixPath >> $env:GITHUB_PATH
         }
 
-    # Build optimizations (caching). No sccache: its per-crate cache entries hit
-    # GitHub's cache rate limit (HTTP 429) when a release starts 48 jobs at once.
+    # Build optimizations (caching)
+    - name: Setup sccache
+      if: inputs.mode == 'build'
+      uses: mozilla-actions/sccache-action@v0.0.9
+
+    - name: Enable sccache
+      if: inputs.mode == 'build'
+      shell: bash
+      run: |
+        echo "SCCACHE_GHA_ENABLED=true" >> $GITHUB_ENV
+        echo "RUSTC_WRAPPER=sccache" >> $GITHUB_ENV
+
     - name: Setup Rust cache
       if: inputs.mode == 'build'
-      uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      uses: swatinem/rust-cache@v2
       with:
         workspaces: "src-tauri -> target"
-        shared-key: "pake-build-${{ runner.os }}${{ runner.arch == 'ARM64' && '-arm64' || '' }}"
-        save-if: ${{ inputs.rust-cache-save == 'true' }}
+        shared-key: "pake-${{ runner.os }}"

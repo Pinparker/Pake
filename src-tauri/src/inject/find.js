@@ -1,7 +1,4 @@
 (function () {
-  if (window.top && window.top !== window) {
-    return;
-  }
   if (window.__PAKE_FIND_SCRIPT__) {
     return;
   }
@@ -202,7 +199,9 @@
       return;
     }
 
-    const css = `
+    const style = document.createElement("style");
+    style.id = STYLE_ID;
+    style.textContent = `
       #${PANEL_ID} {
         position: fixed;
         top: 14px;
@@ -313,16 +312,9 @@
       }
     `;
 
-    if (typeof window.__PAKE_INJECT_STYLE__ === "function") {
-      window.__PAKE_INJECT_STYLE__(css, STYLE_ID);
-    } else {
-      const style = document.createElement("style");
-      style.id = STYLE_ID;
-      style.textContent = css;
-      (document.head || document.body || document.documentElement)?.appendChild(
-        style,
-      );
-    }
+    (document.head || document.body || document.documentElement)?.appendChild(
+      style,
+    );
   }
 
   function createButton(label, title, onClick) {
@@ -530,39 +522,29 @@
   }
 
   function runSearch(query = state.query) {
-    clearTimeout(state.searchTimer);
     state.query = query;
-    // A full scan includes any pending page edits. Disconnect while replacing
-    // DOM marks so our own mutations cannot schedule another search.
-    stopObservingDocumentChanges();
-    try {
-      clearHighlights();
+    clearHighlights();
 
-      if (!query) {
-        state.matches = [];
-        state.activeIndex = -1;
-        state.truncated = false;
-        updateCounter();
-        return getState();
-      }
-
-      const result = collectMatches(query);
-      state.matches = result.matches;
-      state.truncated = result.truncated;
-      state.activeIndex = state.matches.length > 0 ? 0 : -1;
-
-      if (!applyCustomHighlights()) {
-        applyDomHighlights();
-      }
-
+    if (!query) {
+      state.matches = [];
+      state.activeIndex = -1;
+      state.truncated = false;
       updateCounter();
-      scrollActiveIntoView();
       return getState();
-    } finally {
-      if (state.isOpen) {
-        observeDocumentChanges();
-      }
     }
+
+    const result = collectMatches(query);
+    state.matches = result.matches;
+    state.truncated = result.truncated;
+    state.activeIndex = state.matches.length > 0 ? 0 : -1;
+
+    if (!applyCustomHighlights()) {
+      applyDomHighlights();
+    }
+
+    updateCounter();
+    scrollActiveIntoView();
+    return getState();
   }
 
   function debounceSearch(query) {
@@ -681,11 +663,9 @@
   function getFindShortcutAction(event) {
     const userAgent = navigator.userAgent || "";
     const isMac = /macintosh|mac os x/i.test(userAgent);
-    if (isMac) {
-      return "";
-    }
-
-    const hasModifier = event.ctrlKey && !event.metaKey;
+    const hasModifier = isMac
+      ? event.metaKey && !event.ctrlKey
+      : event.ctrlKey && !event.metaKey;
 
     if (!hasModifier || event.altKey) {
       return "";
@@ -701,19 +681,14 @@
     return "";
   }
 
-  // The page gets the shortcut first: listening on window in the bubble phase runs after the
-  // page's own element and document handlers, and a page with its own find (Notion, Google
-  // Docs) calls preventDefault, so Pake's panel stays out of its way. Propagation is left alone.
   function handleFindShortcut(event) {
-    if (event.defaultPrevented) {
-      return;
-    }
     const action = getFindShortcutAction(event);
     if (!action) {
       return;
     }
 
     event.preventDefault();
+    event.stopPropagation();
     window.pakeFind[action]();
   }
 
@@ -728,6 +703,6 @@
   };
 
   if (state.enabled) {
-    window.addEventListener("keydown", handleFindShortcut);
+    document.addEventListener("keydown", handleFindShortcut, true);
   }
 })();

@@ -12,28 +12,6 @@ function makeOptions(overrides: Partial<PakeAppOptions> = {}): PakeAppOptions {
 }
 
 describe('buildWindowConfigOverrides', () => {
-  it.each(['darwin', 'win32', 'linux'] as const)(
-    'disables URL restoration without enabling private mode on %s',
-    (platform) => {
-      expect(
-        buildWindowConfigOverrides(
-          makeOptions({ restoreLastUrl: false }),
-          platform,
-        ),
-      ).toMatchObject({ restore_last_url: false, incognito: false });
-    },
-  );
-  it.each([false, true])(
-    'forwards password autosave=%s to native config',
-    (enabled) => {
-      expect(
-        buildWindowConfigOverrides(
-          makeOptions({ passwordAutosave: enabled }),
-          'win32',
-        ).password_autosave,
-      ).toBe(enabled);
-    },
-  );
   it('matches the default snapshot on macOS', () => {
     const result = buildWindowConfigOverrides(makeOptions(), 'darwin');
     expect(result).toMatchSnapshot();
@@ -101,48 +79,6 @@ describe('buildWindowConfigOverrides', () => {
     ).toBe(false);
   });
 
-  it('only forwards navigationButtons on macOS', () => {
-    expect(
-      buildWindowConfigOverrides(
-        { ...makeOptions(), navigationButtons: true },
-        'darwin',
-      ).navigation_buttons,
-    ).toBe(true);
-    expect(
-      buildWindowConfigOverrides(
-        { ...makeOptions(), navigationButtons: true },
-        'linux',
-      ).navigation_buttons,
-    ).toBe(false);
-    expect(
-      buildWindowConfigOverrides(
-        { ...makeOptions(), navigationButtons: true },
-        'win32',
-      ).navigation_buttons,
-    ).toBe(false);
-  });
-
-  it('only forwards hideWindowDecorations on Windows and Linux', () => {
-    expect(
-      buildWindowConfigOverrides(
-        { ...makeOptions(), hideWindowDecorations: true },
-        'darwin',
-      ).hide_window_decorations,
-    ).toBe(false);
-    expect(
-      buildWindowConfigOverrides(
-        { ...makeOptions(), hideWindowDecorations: true },
-        'linux',
-      ).hide_window_decorations,
-    ).toBe(true);
-    expect(
-      buildWindowConfigOverrides(
-        { ...makeOptions(), hideWindowDecorations: true },
-        'win32',
-      ).hide_window_decorations,
-    ).toBe(true);
-  });
-
   it('only enables start_to_tray when both flag and tray are on', () => {
     expect(
       buildWindowConfigOverrides(
@@ -183,13 +119,12 @@ describe('buildWindowConfigOverrides', () => {
       min_width: 800,
       min_height: 600,
       enable_wasm: true,
+      enable_drag_drop: true,
       ignore_certificate_errors: true,
       new_window: true,
       enable_find: true,
       force_internal_navigation: true,
       internal_url_regex: '^https://example\\.com',
     });
-    // --enable-drag-drop is still accepted but no longer reaches the window.
-    expect(result).not.toHaveProperty('enable_drag_drop');
   });
 });

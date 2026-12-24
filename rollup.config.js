@@ -1,6 +1,6 @@
 import path from "path";
 import fs from "fs";
-import { fileURLToPath } from "node:url";
+import appRootPath from "app-root-path";
 import typescript from "rollup-plugin-typescript2";
 import alias from "@rollup/plugin-alias";
 import commonjs from "@rollup/plugin-commonjs";
@@ -18,7 +18,6 @@ if (process.platform === "darwin") {
 }
 
 const isProduction = process.env.NODE_ENV === "production";
-const projectDirectory = path.dirname(fileURLToPath(import.meta.url));
 const devPlugins = !isProduction ? [pakeCliDevPlugin()] : [];
 
 export default {
@@ -54,7 +53,7 @@ export default {
       compilerOptions: {
         target: "es2020",
         module: "esnext",
-        moduleResolution: "bundler",
+        moduleResolution: "node",
         esModuleInterop: true,
         allowSyntheticDefaultImports: true,
       },
@@ -66,7 +65,7 @@ export default {
       preventAssignment: true,
     }),
     alias({
-      entries: [{ find: "@", replacement: path.join(projectDirectory, "bin") }],
+      entries: [{ find: "@", replacement: path.join(appRootPath.path, "bin") }],
     }),
     ...devPlugins,
   ],

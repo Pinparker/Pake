@@ -33,6 +33,9 @@ let tauriConfig = {
   bundle: platformConfig.bundle,
   app: {
     ...CommonConf.app,
+    trayIcon: {
+      ...(platformConfig?.app?.trayIcon ?? {}),
+    },
   },
   build: CommonConf.build,
   pake: pakeConf,

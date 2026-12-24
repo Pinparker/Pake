@@ -1,12 +1,8 @@
 # Pake Action
 
-<div align="center">
+Transform any webpage into a lightweight desktop app with a single GitHub Actions step.
 
-**English** · [中文](pake-action_CN.md)
-
-</div>
-
-Call Pake from your own GitHub Actions workflow to turn any webpage into a lightweight desktop app in a single step. To build online without writing a workflow, see [GitHub Actions Usage](github-actions-usage.md).
+> This guide shows how to use Pake as a GitHub Action in your own projects. For using our project's built-in GitHub Actions workflow, see [GitHub Actions Usage](github-actions-usage.md).
 
 ## Quick Start
 
@@ -20,15 +16,15 @@ Call Pake from your own GitHub Actions workflow to turn any webpage into a light
 
 ## Inputs
 
-| Parameter    | Description                                                                                    | Required | Default |
-| ------------ | ---------------------------------------------------------------------------------------------- | -------- | ------- |
-| `url`        | Target URL to package                                                                          | ✅       |         |
-| `name`       | Application name                                                                               | ✅       |         |
-| `output-dir` | Output directory                                                                               |          | `dist`  |
-| `icon`       | Custom app icon URL or path. An Icon Composer `.icon` package must be a local path, not a URL. |          |         |
-| `width`      | Window width                                                                                   |          | `1200`  |
-| `height`     | Window height                                                                                  |          | `780`   |
-| `debug`      | Enable debug mode                                                                              |          | `false` |
+| Parameter    | Description              | Required | Default |
+| ------------ | ------------------------ | -------- | ------- |
+| `url`        | Target URL to package    | ✅       |         |
+| `name`       | Application name         | ✅       |         |
+| `output-dir` | Output directory         |          | `dist`  |
+| `icon`       | Custom app icon URL/path |          |         |
+| `width`      | Window width             |          | `1200`  |
+| `height`     | Window height            |          | `780`   |
+| `debug`      | Enable debug mode        |          | `false` |
 
 ## Outputs
 
@@ -92,11 +88,11 @@ jobs:
 
 ## Supported Platforms
 
-- **Linux**: `.deb` package, or `.rpm` / `.AppImage` when that is the one that built (Ubuntu runners)
-- **macOS**: `.app` bundle (macOS runners)
-- **Windows**: `.msi` installer (Windows runners)
+- **Linux**: `.deb` packages (Ubuntu runners)
+- **macOS**: `.app` and `.dmg` packages (macOS runners)
+- **Windows**: `.exe` and `.msi` packages (Windows runners)
 
-Each run moves the one package the CLI wrote during that run into the output directory and reports it as `package-path`; when two packages of the same format turn up, the step fails instead of guessing. Use GitHub's matrix strategy to build for multiple platforms simultaneously.
+Use GitHub's matrix strategy to build for multiple platforms simultaneously.
 
 ## Related Documentation
 

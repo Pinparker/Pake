@@ -1,57 +1,11 @@
-// Prefer native webview navigation over page JS so Ctrl+R / [ / ] still work
-// on blank error shells (no JS context). Falls back to history/location when
-// the IPC bridge is unavailable.
-function nativeNavigate(action) {
-  const invoke = window.__PAKE_NATIVE__?.core?.invoke;
-  if (invoke) {
-    invoke("webview_navigate", { action }).catch(() => {
-      fallbackNavigate(action);
-    });
-    return;
-  }
-  fallbackNavigate(action);
-}
-
-function fallbackNavigate(action) {
-  if (action === "reload") {
-    window.location.reload();
-  } else if (action === "back") {
-    window.history.back();
-  } else if (action === "forward") {
-    window.history.forward();
-  } else if (action === "home") {
-    const homeUrl = packagedHomeUrl();
-    if (homeUrl) {
-      window.location.href = homeUrl;
-    }
-  }
-}
-
-// A page on another origin has no IPC, so it goes home by address. A local
-// app's url is only a file name, which would resolve against the site the
-// window is on; its bundled page lives where navigation.rs says it does.
-function packagedHomeUrl() {
-  const url = window.pakeConfig?.url;
-  if (!url || window.pakeConfig?.url_type !== "local") {
-    return url;
-  }
-  const base = /win/i.test(getDesktopPlatform())
-    ? "http://tauri.localhost/"
-    : "tauri://localhost/";
-  // Same escaping as local_site::entry_path, so `chart #1.html` stays one file name.
-  return (
-    base + url.replace(/%/g, "%25").replace(/#/g, "%23").replace(/\?/g, "%3F")
-  );
-}
-
 const shortcuts = {
-  "[": () => nativeNavigate("back"),
-  "]": () => nativeNavigate("forward"),
+  "[": () => window.history.back(),
+  "]": () => window.history.forward(),
   "-": () => zoomOut(),
   "=": () => zoomIn(),
   "+": () => zoomIn(),
   0: () => setZoom("100%"),
-  r: () => nativeNavigate("reload"),
+  r: () => window.location.reload(),
   ArrowUp: () => scrollTo(0, 0),
   ArrowDown: () => scrollTo(0, document.body.scrollHeight),
 };
@@ -61,37 +15,25 @@ function setZoom(zoom) {
   // CSS hacks. `transform: scale` and `html.style.zoom` break complex SPAs like
   // ChatGPT: the page shifts right on Windows and parts of the UI stop repainting
   // on macOS. Native zoom recalculates layout exactly like a browser does.
-  const zoomPercent = normalizeZoomPercent(zoom);
-  const normalizedZoom = `${zoomPercent}%`;
-  const invoke = window.__PAKE_NATIVE__?.core?.invoke;
+  const invoke = window.__TAURI__?.core?.invoke;
   if (invoke) {
-    invoke("set_zoom", { percent: zoomPercent }).catch(() => {});
+    invoke("set_zoom", { percent: parseFloat(zoom) }).catch(() => {});
   }
 
-  try {
-    window.localStorage.setItem("htmlZoom", normalizedZoom);
-  } catch {}
+  window.localStorage.setItem("htmlZoom", zoom);
 }
 
 function zoomCommon(zoomChange) {
-  let currentZoom = "100%";
-  try {
-    currentZoom = window.localStorage.getItem("htmlZoom") || "100%";
-  } catch {}
-  setZoom(zoomChange(normalizeZoomPercent(currentZoom)));
+  const currentZoom = window.localStorage.getItem("htmlZoom") || "100%";
+  setZoom(zoomChange(currentZoom));
 }
 
 function zoomIn() {
-  zoomCommon((currentZoom) => `${Math.min(currentZoom + 10, 200)}%`);
+  zoomCommon((currentZoom) => `${Math.min(parseInt(currentZoom) + 10, 200)}%`);
 }
 
 function zoomOut() {
-  zoomCommon((currentZoom) => `${Math.max(currentZoom - 10, 30)}%`);
-}
-
-function normalizeZoomPercent(zoom) {
-  const parsed = parseFloat(zoom);
-  return Number.isFinite(parsed) ? parsed : 100;
+  zoomCommon((currentZoom) => `${Math.max(parseInt(currentZoom) - 10, 30)}%`);
 }
 
 let pasteAsPlainTextPending = false;
@@ -108,431 +50,6 @@ function handleShortcut(event) {
   if (shortcuts[event.key]) {
     event.preventDefault();
     shortcuts[event.key]();
-  }
-}
-
-// What the macOS app menu carries and Windows and Linux, with no menu, lacked:
-// close the window, quit, copy the page address, as a browser's Ctrl+W, Ctrl+Q
-// and Ctrl+L. A browser keeps all three for itself, so no page relies on them.
-function closeCurrentWindow() {
-  // close() raises the window's close request, so hide-on-close still applies.
-  window.__PAKE_NATIVE__?.window?.getCurrentWindow?.()?.close?.();
-}
-
-function quitApp() {
-  window.__PAKE_NATIVE__?.core?.invoke?.("quit_app")?.catch?.(() => {});
-}
-
-function copyPageAddress() {
-  const address = window.location.href;
-  const write = navigator.clipboard?.writeText?.(address);
-  if (write?.catch) {
-    write.catch(() => copyTextWithSelection(address));
-  } else if (!write) {
-    copyTextWithSelection(address);
-  }
-}
-
-function copyTextWithSelection(text) {
-  const field = document.createElement("textarea");
-  field.value = text;
-  field.setAttribute("readonly", "");
-  field.style.cssText = "position:fixed;top:0;left:0;opacity:0;";
-  document.body.appendChild(field);
-  field.select();
-  document.execCommand("copy");
-  field.remove();
-}
-
-const windowShortcuts = {
-  w: closeCurrentWindow,
-  q: quitApp,
-  l: copyPageAddress,
-};
-
-function parseOpenUrlInput(raw) {
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  if (!trimmed || /\s/.test(trimmed)) return null;
-
-  if (trimmed.includes("://")) {
-    try {
-      const url = new URL(trimmed);
-      return (url.protocol === "http:" || url.protocol === "https:") &&
-        url.hostname
-        ? url.href
-        : null;
-    } catch {
-      return null;
-    }
-  }
-
-  const authority = trimmed.split(/[/?#]/, 1)[0];
-  if (!authority.startsWith("[") && authority.includes(":")) {
-    const colon = authority.indexOf(":");
-    const port = authority.slice(colon + 1);
-    if (!/^\d+$/.test(port)) return null;
-  }
-
-  try {
-    const url = new URL(`https://${trimmed}`);
-    const host = url.hostname.toLowerCase();
-    const looksLikeHost =
-      host === "localhost" || host.includes(".") || host.startsWith("[");
-    return looksLikeHost ? url.href : null;
-  } catch {
-    return null;
-  }
-}
-
-function openUrlPrompt() {
-  if (typeof window.prompt !== "function") return;
-  const message = isChineseLanguage()
-    ? "输入要打开的网址（支持 http:// 或 https:// 链接）："
-    : "Enter an http:// or https:// URL to open in this window:";
-  const entered = window.prompt(message, "");
-  const target = parseOpenUrlInput(entered);
-  if (target) {
-    window.location.href = target;
-  }
-}
-
-const shiftShortcuts = {
-  h: () => nativeNavigate("home"),
-  l: openUrlPrompt,
-};
-
-const altShortcuts = {
-  ArrowLeft: () => nativeNavigate("back"),
-  ArrowRight: () => nativeNavigate("forward"),
-};
-
-// The page gets these keys first: this listens on window for keydown in the
-// bubble phase, after the page's own handlers, and leaves alone a key the page
-// prevented. A web terminal or editor that takes Ctrl+W (delete a word), Ctrl+L
-// (clear) or Alt+Left (word left) on keydown keeps it, as find.js does for Ctrl+F.
-function handleWindowShortcut(event) {
-  if (!isNonMacDesktop() || event.defaultPrevented || event.repeat) {
-    return;
-  }
-
-  let action;
-  if (event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey) {
-    action = windowShortcuts[event.key?.toLowerCase?.()];
-  } else if (
-    event.ctrlKey &&
-    event.shiftKey &&
-    !event.altKey &&
-    !event.metaKey
-  ) {
-    // A window the page opened, such as a sign-in popup, is not the app's.
-    action = window.pakeConfig?.page_popup
-      ? undefined
-      : shiftShortcuts[event.key?.toLowerCase?.()];
-  } else if (
-    event.altKey &&
-    !event.ctrlKey &&
-    !event.shiftKey &&
-    !event.metaKey
-  ) {
-    action = altShortcuts[event.key];
-  }
-  if (!action) {
-    return;
-  }
-
-  event.preventDefault();
-  action();
-}
-
-const EDITABLE_SKIPPED_SHORTCUTS = new Set(["ArrowUp", "ArrowDown", "[", "]"]);
-
-function handleWebShortcut(event) {
-  if (event.defaultPrevented || event.altKey) {
-    return;
-  }
-  if (event.shiftKey && event.key !== "+") {
-    return;
-  }
-  if (
-    EDITABLE_SKIPPED_SHORTCUTS.has(event.key) &&
-    isEditableElement(document.activeElement)
-  ) {
-    return;
-  }
-
-  if (isNonMacDesktop() && event.ctrlKey && !event.metaKey) {
-    handleShortcut(event);
-    return;
-  }
-
-  const isMac = /mac/i.test(getDesktopPlatform());
-  const isMacScrollShortcut =
-    event.key === "ArrowUp" || event.key === "ArrowDown";
-  if (isMac && event.metaKey && !event.ctrlKey && isMacScrollShortcut) {
-    handleShortcut(event);
-  }
-}
-
-function toggleNativeFullscreen(appWindow) {
-  appWindow
-    .isFullscreen()
-    .then((fullscreen) => {
-      if (document.fullscreenElement && document.exitFullscreen) {
-        return document.exitFullscreen();
-      }
-      return appWindow.setFullscreen(!fullscreen);
-    })
-    .catch((error) => {
-      console.warn("[Pake] Failed to toggle native fullscreen:", error);
-    });
-}
-
-function handleWindowFullscreenShortcut(event) {
-  if (
-    !event.isTrusted ||
-    event.repeat ||
-    event.key !== "F11" ||
-    !isNonMacDesktop()
-  ) {
-    return;
-  }
-
-  const appWindow = window.__PAKE_NATIVE__?.window?.getCurrentWindow?.();
-  if (!appWindow) {
-    return;
-  }
-
-  event.preventDefault();
-  event.stopImmediatePropagation();
-  toggleNativeFullscreen(appWindow);
-}
-
-function getDesktopPlatform() {
-  return (
-    navigator.userAgentData?.platform ||
-    navigator.platform ||
-    navigator.userAgent
-  );
-}
-
-function isNonMacDesktop() {
-  return /win|linux/i.test(getDesktopPlatform());
-}
-
-function hasImmersiveHeader(config = window["pakeConfig"] || {}) {
-  return /mac/i.test(getDesktopPlatform())
-    ? config.hide_title_bar === true
-    : config.hide_window_decorations === true;
-}
-
-function isEditableElement(element) {
-  if (!element) return false;
-
-  const tagName = element.tagName;
-  return (
-    tagName === "INPUT" || tagName === "TEXTAREA" || element.isContentEditable
-  );
-}
-
-function hasSelectedText() {
-  return Boolean(window.getSelection?.()?.toString());
-}
-
-const NON_TEXT_INPUT_TYPES = new Set([
-  "button",
-  "checkbox",
-  "color",
-  "file",
-  "hidden",
-  "image",
-  "radio",
-  "range",
-  "reset",
-  "submit",
-]);
-
-function isTextInputElement(element) {
-  return (
-    element?.tagName === "INPUT" &&
-    !NON_TEXT_INPUT_TYPES.has((element.type || "text").toLowerCase())
-  );
-}
-
-function selectEditableElement(element) {
-  if (typeof element.select === "function") {
-    element.select();
-    return true;
-  }
-
-  if (element.isContentEditable) {
-    const range = document.createRange();
-    range.selectNodeContents(element);
-    const selection = window.getSelection?.();
-    if (!selection) return false;
-
-    selection.removeAllRanges();
-    selection.addRange(range);
-    return true;
-  }
-
-  return false;
-}
-
-function canPasteIntoEditableElement(element) {
-  if (!isEditableElement(element)) return false;
-
-  if (element.tagName === "INPUT") {
-    return (
-      isTextInputElement(element) &&
-      element.disabled !== true &&
-      element.readOnly !== true
-    );
-  }
-
-  if (element.tagName === "TEXTAREA") {
-    return element.disabled !== true && element.readOnly !== true;
-  }
-
-  return true;
-}
-
-function insertTextIntoEditableElement(element, text) {
-  if (!text) return false;
-
-  if (document.execCommand("insertText", false, text)) {
-    return true;
-  }
-
-  if (
-    element &&
-    (isTextInputElement(element) || element.tagName === "TEXTAREA") &&
-    typeof element.setRangeText === "function"
-  ) {
-    const valueLength =
-      typeof element.value === "string" ? element.value.length : 0;
-    const start =
-      typeof element.selectionStart === "number"
-        ? element.selectionStart
-        : valueLength;
-    const end =
-      typeof element.selectionEnd === "number" ? element.selectionEnd : start;
-    element.setRangeText(text, start, end, "end");
-    element.dispatchEvent?.(new Event("input", { bubbles: true }));
-    return true;
-  }
-
-  return false;
-}
-
-let clipboardPasteFallbackTarget;
-let clipboardPasteFallbackArmedAt = 0;
-// An armed fallback older than this is a leftover from a keyup the window
-// never saw (alt-tab mid-press); firing it on a later plain "v" keyup would
-// paste unexpectedly.
-const CLIPBOARD_PASTE_FALLBACK_TTL_MS = 5000;
-
-function pasteClipboardText(activeElement) {
-  const readText = navigator.clipboard?.readText;
-  if (typeof readText !== "function") {
-    return;
-  }
-
-  readText
-    .call(navigator.clipboard)
-    .then((text) => {
-      insertTextIntoEditableElement(activeElement, text);
-    })
-    .catch(() => {});
-}
-
-function handleClipboardShortcut(event) {
-  if (
-    event.isTrusted !== true ||
-    !isNonMacDesktop() ||
-    !event.ctrlKey ||
-    event.metaKey ||
-    event.altKey ||
-    event.shiftKey
-  ) {
-    return false;
-  }
-
-  const key = event.key?.toLowerCase();
-  const activeElement = document.activeElement;
-  const isEditable = isEditableElement(activeElement);
-
-  if (key === "c" && (isEditable || hasSelectedText())) {
-    document.execCommand("copy");
-    event.preventDefault();
-    return true;
-  }
-
-  if (key === "x" && isEditable) {
-    document.execCommand("cut");
-    event.preventDefault();
-    return true;
-  }
-
-  if (key === "v" && canPasteIntoEditableElement(activeElement)) {
-    // Let the native WebView paste event run first so images, files, and rich
-    // clipboard formats remain intact. If the platform does not emit paste,
-    // keyup applies the existing text-only fallback. Key-repeat must not
-    // re-arm: after a native paste already fired and disarmed the fallback,
-    // a repeat keydown re-arming it would make keyup paste text a second
-    // time. Repeats only refresh the TTL of a still-armed target.
-    if (!event.repeat) {
-      clipboardPasteFallbackTarget = activeElement;
-      clipboardPasteFallbackArmedAt = Date.now();
-    } else if (clipboardPasteFallbackTarget === activeElement) {
-      clipboardPasteFallbackArmedAt = Date.now();
-    }
-    return false;
-  }
-
-  if (key === "a" && isEditable && selectEditableElement(activeElement)) {
-    event.preventDefault();
-    return true;
-  }
-
-  return false;
-}
-
-function handleClipboardPasteFallback(event) {
-  if (
-    event.isTrusted !== true ||
-    !isNonMacDesktop() ||
-    event.key?.toLowerCase() !== "v"
-  ) {
-    return false;
-  }
-
-  const activeElement = clipboardPasteFallbackTarget;
-  const armedAt = clipboardPasteFallbackArmedAt;
-  clipboardPasteFallbackTarget = undefined;
-  if (
-    !activeElement ||
-    Date.now() - armedAt > CLIPBOARD_PASTE_FALLBACK_TTL_MS ||
-    document.activeElement !== activeElement ||
-    !canPasteIntoEditableElement(activeElement)
-  ) {
-    return false;
-  }
-
-  pasteClipboardText(activeElement);
-  return true;
-}
-
-function handlePaste(event) {
-  clipboardPasteFallbackTarget = undefined;
-  if (!pasteAsPlainTextPending) return;
-
-  event.preventDefault();
-  event.stopImmediatePropagation();
-
-  const text = event.clipboardData?.getData("text/plain") || "";
-  if (text) {
-    document.execCommand("insertText", false, text);
   }
 }
 
@@ -575,12 +92,34 @@ const DOWNLOADABLE_FILE_EXTENSIONS = {
     "apk",
     "ipa",
   ],
-  // Navigable web formats (json/xml/js/css/html and friends) are intentionally
-  // omitted: documentation and SPA content negotiation often serve them as
-  // in-app pages. Real file downloads still match via the download attribute,
-  // ?download / ?attachment, or binary extensions below.
-  data: ["csv", "sql", "db", "sqlite"],
-  scripts: ["sh", "bat", "ps1"],
+  data: [
+    "json",
+    "xml",
+    "csv",
+    "sql",
+    "db",
+    "sqlite",
+    "yaml",
+    "yml",
+    "toml",
+    "ini",
+    "cfg",
+    "conf",
+    "log",
+  ],
+  code: [
+    "js",
+    "ts",
+    "jsx",
+    "tsx",
+    "css",
+    "scss",
+    "sass",
+    "less",
+    "sh",
+    "bat",
+    "ps1",
+  ],
   fonts: ["ttf", "otf", "woff", "woff2", "eot"],
   design: ["ai", "psd", "sketch", "fig", "xd"],
   system: [
@@ -629,12 +168,14 @@ const PREVIEWABLE_MEDIA_EXTENSIONS = [
   "m4a",
 ];
 
-// Path fragments that often host real file downloads. Keep this list empty:
-// SPA routes such as "/assets/", "/dist/", "/files/", "/releases/",
-// "/attachments/", and "/download/" (e.g. "/download/mac") have been mistaken
-// for downloads in the wild. Real downloads still match via the download
-// attribute, ?download / ?attachment query hints, or file extensions.
-const DOWNLOAD_PATH_PATTERNS = [];
+const DOWNLOAD_PATH_PATTERNS = [
+  "/download/",
+  "/files/",
+  "/attachments/",
+  "/assets/",
+  "/releases/",
+  "/dist/",
+];
 
 // Language detection utilities
 function getUserLanguage() {
@@ -651,15 +192,20 @@ function isChineseLanguage(language = getUserLanguage()) {
   );
 }
 
-// User notification helper. Rust download_file already shows an in-page toast
-// on failure via show_toast, so avoid raising a second Web Notification (which
-// would also increment the Dock unread badge).
+// User notification helper
 function showDownloadError(filename) {
   const isChinese = isChineseLanguage();
   const message = isChinese
     ? `下载失败: ${filename}`
     : `Download failed: ${filename}`;
-  console.error(message);
+
+  if (window.Notification && Notification.permission === "granted") {
+    new Notification(isChinese ? "下载错误" : "Download Error", {
+      body: message,
+    });
+  } else {
+    console.error(message);
+  }
 }
 
 function getExtension(url) {
@@ -721,30 +267,12 @@ function shouldBypassPakeLinkHandling(rawHref) {
 }
 
 function shouldNavigateAuthInCurrentWindow() {
-  // WKWebView can abort on auth popups, while WebKitGTK may return a truthy
-  // proxy even when the native side denies the window. Keep those platforms
-  // in-place without changing the working WebView2 popup path on Windows.
-  return /mac|linux/i.test(getDesktopPlatform());
+  return /macintosh|mac os x/i.test(navigator.userAgent);
 }
 
 function canNavigateAuthUrl(url) {
   const normalizedUrl = normalizeAnchorHref(url).toLowerCase();
   return normalizedUrl !== "" && normalizedUrl !== "about:blank";
-}
-
-function isAppleAuthPopup(url, name) {
-  if (name === "AppleAuthentication") {
-    return true;
-  }
-
-  try {
-    return (
-      new URL(url, window.location.href).hostname.toLowerCase() ===
-      "appleid.apple.com"
-    );
-  } catch (error) {
-    return false;
-  }
 }
 
 function navigateInCurrentWindow(url) {
@@ -753,13 +281,6 @@ function navigateInCurrentWindow(url) {
 }
 
 function openAuthNavigation(originalWindowOpen, url, name, specs) {
-  if (isAppleAuthPopup(url, name)) {
-    const authWindow = originalWindowOpen.call(window, url, name, specs);
-    if (authWindow) {
-      return authWindow;
-    }
-  }
-
   if (shouldNavigateAuthInCurrentWindow() && canNavigateAuthUrl(url)) {
     return navigateInCurrentWindow(url);
   }
@@ -772,148 +293,84 @@ function openAuthNavigation(originalWindowOpen, url, name, specs) {
   return authWindow;
 }
 
-// A popup's page closes itself the moment it has answered its opener, often
-// in its first script, while an IPC call of that page load is still out:
-// Tauri's notification plugin asks for its permission in every document.
-// WebKit cancels a closing page's requests, and on macOS the answer to a
-// cancelled IPC request ends the whole app, because the release profile
-// cannot catch the exception WebKit raises for it (measured: every sign-in
-// popup that closed itself took the app with it). The answer takes a couple
-// of milliseconds, so the close waits them out. Every top-level page gets
-// the wait: a popup opened with noopener has no window.opener to tell it by.
-// In the main window it is a precaution only; a first page that closed
-// itself there did not end the app in three runs without it.
-const WINDOW_CLOSE_DELAY_MS = 150;
-function isTopWindow() {
-  return !window.top || window === window.top;
-}
-
-function deferWindowClose() {
-  if (!isTopWindow() || typeof window.close !== "function") return;
-  if (!/mac/i.test(getDesktopPlatform())) return;
-  const nativeClose = window.close.bind(window);
-  let pending = false;
-  window.close = function () {
-    if (pending) return;
-    pending = true;
-    setTimeout(() => {
-      pending = false;
-      nativeClose();
-    }, WINDOW_CLOSE_DELAY_MS);
-  };
-}
-deferWindowClose();
-
-// Install the receiver at document start: a subframe can open a link before
-// the main page's DOMContentLoaded routing setup has run.
-let openFrameLink = null;
-const pendingFrameLinks = [];
-function isDescendantFrame(source, parent = window) {
-  for (let index = 0; index < parent.frames.length; index++) {
-    const frame = parent.frames[index];
-    if (frame === source || isDescendantFrame(source, frame)) return true;
-  }
-  return false;
-}
-function routeFrameLink(source, href) {
-  try {
-    // Recheck on delivery because the frame may have been removed meanwhile.
-    if (!isDescendantFrame(source)) return;
-    const url = new URL(href);
-    if (!["http:", "https:", "mailto:", "tel:"].includes(url.protocol)) return;
-    if (openFrameLink) {
-      openFrameLink.call(window, url.href, "_blank");
-    } else {
-      pendingFrameLinks.push({ source, href: url.href });
-    }
-  } catch (error) {
-    console.error("[Pake] Failed to route frame link:", error);
-  }
-}
-if (isTopWindow()) {
-  window.addEventListener("message", (event) => {
-    if (
-      event.data?.type !== "pake:frame-external-link" ||
-      typeof event.data.url !== "string" ||
-      !event.source ||
-      event.source === window
-    )
-      return;
-    routeFrameLink(event.source, event.data.url);
-  });
-  window.addEventListener("pagehide", () => {
-    pendingFrameLinks.length = 0;
-  });
-}
-
 document.addEventListener("DOMContentLoaded", () => {
-  const tauri = window.__PAKE_NATIVE__;
+  const tauri = window.__TAURI__;
   const appWindow = tauri.window.getCurrentWindow();
   const invoke = tauri.core.invoke;
   const pakeConfig = window["pakeConfig"] || {};
   const forceInternalNavigation = pakeConfig.force_internal_navigation === true;
-  const matchesInternalUrl = createInternalUrlMatcher(
-    pakeConfig.internal_url_regex,
-  );
-  const topWindow = isTopWindow();
-
-  if (topWindow) {
-    if (!document.getElementById("pake-top-dom") && hasImmersiveHeader()) {
-      const topDom = document.createElement("div");
-      topDom.id = "pake-top-dom";
-      document.body.appendChild(topDom);
-    }
-
-    const domEl = document.getElementById("pake-top-dom");
-
-    if (domEl) {
-      domEl.addEventListener("touchstart", () => {
-        appWindow.startDragging();
-      });
-
-      domEl.addEventListener("mousedown", (e) => {
-        e.preventDefault();
-        if (e.buttons === 1 && e.detail !== 2) {
-          appWindow.startDragging();
-        }
-      });
-
-      domEl.addEventListener("dblclick", () => {
-        if (/mac/i.test(getDesktopPlatform())) {
-          invoke("titlebar_double_click").catch(() => {});
-        } else {
-          toggleNativeFullscreen(appWindow);
-        }
-      });
-    }
-
-    if (window["pakeConfig"]?.disabled_web_shortcuts !== true) {
-      document.addEventListener(
-        "keydown",
-        handleWindowFullscreenShortcut,
-        true,
-      );
-      document.addEventListener("keydown", handleWebShortcut);
-      window.addEventListener("keydown", handleWindowShortcut);
+  const internalUrlRegex = pakeConfig.internal_url_regex || "";
+  let internalUrlPattern = null;
+  if (internalUrlRegex) {
+    try {
+      internalUrlPattern = new RegExp(internalUrlRegex);
+    } catch (e) {
+      console.error("[Pake] Invalid internal_url_regex pattern:", e);
     }
   }
 
-  document.addEventListener("keydown", handleClipboardShortcut, true);
-  document.addEventListener("keyup", handleClipboardPasteFallback, true);
-  document.addEventListener("paste", handlePaste, true);
+  if (!document.getElementById("pake-top-dom")) {
+    const topDom = document.createElement("div");
+    topDom.id = "pake-top-dom";
+    document.body.appendChild(topDom);
+  }
+
+  const domEl = document.getElementById("pake-top-dom");
+
+  domEl.addEventListener("touchstart", () => {
+    appWindow.startDragging();
+  });
+
+  domEl.addEventListener("mousedown", (e) => {
+    e.preventDefault();
+    if (e.buttons === 1 && e.detail !== 2) {
+      appWindow.startDragging();
+    }
+  });
+
+  domEl.addEventListener("dblclick", () => {
+    appWindow.isFullscreen().then((fullscreen) => {
+      appWindow.setFullscreen(!fullscreen);
+    });
+  });
+
+  if (window["pakeConfig"]?.disabled_web_shortcuts !== true) {
+    document.addEventListener("keyup", (event) => {
+      if (/windows|linux/i.test(navigator.userAgent) && event.ctrlKey) {
+        handleShortcut(event);
+      }
+      if (/macintosh|mac os x/i.test(navigator.userAgent) && event.metaKey) {
+        handleShortcut(event);
+      }
+    });
+  }
+
+  document.addEventListener(
+    "paste",
+    (event) => {
+      if (pasteAsPlainTextPending) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+
+        const text = event.clipboardData?.getData("text/plain") || "";
+        if (text) {
+          document.execCommand("insertText", false, text);
+        }
+      }
+    },
+    true,
+  );
 
   // Trigger a native browser download via a transient anchor click. The Rust
   // on_download handler then writes the file to the Downloads folder. This is
   // used for blob:/data: URLs because routing their bytes through the Tauri
   // IPC fails on strict-CSP sites (e.g. Gemini), whose connect-src blocks the
-  // IPC origin. It also handles attachments when remote IPC is denied.
-  const nativeDownloadAnchors = new WeakSet();
+  // IPC origin. The native download path is independent of the page CSP.
   function triggerNativeDownload(url, filename) {
     const anchor = document.createElement("a");
     anchor.href = url;
     anchor.download = filename || "";
     anchor.style.display = "none";
-    nativeDownloadAnchors.add(anchor);
     document.body.appendChild(anchor);
     anchor.click();
     document.body.removeChild(anchor);
@@ -923,11 +380,8 @@ document.addEventListener("DOMContentLoaded", () => {
   const isSpecialDownload = (url) =>
     ["blob", "data"].some((protocol) => url.startsWith(protocol));
 
-  // Cmd/Ctrl+click is a browser "open related" gesture, not "save as".
-  // Only the download attribute and downloadable-file heuristics force a
-  // download; modifiers must not rewrite ordinary navigation.
-  const isDownloadRequired = (url, anchorElement, _e) =>
-    Boolean(anchorElement.download) || isDownloadableFile(url);
+  const isDownloadRequired = (url, anchorElement, e) =>
+    anchorElement.download || e.metaKey || e.ctrlKey || isDownloadableFile(url);
 
   const handleExternalLink = (url) => {
     // Don't try to open blob: or data: URLs with shell
@@ -936,182 +390,49 @@ document.addEventListener("DOMContentLoaded", () => {
       return;
     }
 
-    // WebView2 runs this script in subframes too, where IPC is denied for the
-    // frame's own origin. Hand the link to the top page like frame_links.js.
-    if (!topWindow) {
-      window.top.postMessage({ type: "pake:frame-external-link", url }, "*");
-      return;
-    }
-
-    invoke("plugin:opener|open_url", {
-      url,
+    invoke("plugin:shell|open", {
+      path: url,
     }).catch((error) => {
-      console.error("Failed to open URL with opener:", url, error);
+      console.error("Failed to open URL with shell:", url, error);
     });
   };
 
-  function downloadFile(url, filename) {
-    // download attributes reliably force same-origin resources to save instead
-    // of navigating. Cross-origin resources retain the HTTP fallback because
-    // browsers can ignore their download attribute (including PDFs and images).
-    if (
-      window.pakeNativeDownloads === true &&
-      (isSpecialDownload(url) ||
-        new URL(url, window.location.href).origin === window.location.origin)
-    ) {
-      triggerNativeDownload(url, filename);
-      return Promise.resolve();
-    }
-    return invoke("download_file", {
-      params: {
-        url,
-        filename,
-        language: getUserLanguage(),
-        user_agent: navigator.userAgent,
-        page_url: window.location.href,
-      },
-    }).catch((error) => {
-      // Debug and release builds have different ACL rejection messages.
-      // Let the browser handle attachments without granting remote IPC.
-      if (/^(?:Command )?download_file not allowed\b/.test(String(error))) {
-        triggerNativeDownload(url, filename);
-        return;
-      }
-      console.error("Failed to download file:", filename, error);
-      showDownloadError(filename);
-    });
-  }
-
-  const isInternalUrl = (url) => matchesInternalUrl(url, window.location.href);
-
-  // An internal target="_blank" link clicked with --new-window, waiting for
-  // the page's own handlers to have their say.
-  let pendingBlankLink = null;
-  const openUnhandledBlankLink = (e) => {
-    const pending = pendingBlankLink;
-    pendingBlankLink = null;
-    if (!pending || pending.event !== e || e.defaultPrevented) return;
-    if (pending.url) {
-      e.preventDefault();
-      originalWindowOpen.call(window, pending.url, "_blank");
-      return;
-    }
-    routeLateNewTabLink(e, pending.anchor);
-  };
-
-  // A held link got its address during the click and nobody handled it: route
-  // it now as the click guard would have at the start. An internal address
-  // without --new-window is left to the default action, which follows the
-  // link's _self target inside the app.
-  const routeLateNewTabLink = (e, anchorElement) => {
-    let lateUrl;
+  // Check if URL belongs to the same domain (including subdomains)
+  const isSameDomain = (url) => {
     try {
-      lateUrl = new URL(anchorElement.href);
-    } catch (error) {
-      return;
-    }
-    if (!["http:", "https:"].includes(lateUrl.protocol)) return;
-    const absoluteUrl = lateUrl.href;
-    if (forceInternalNavigation || window.isAuthLink(absoluteUrl)) {
-      e.preventDefault();
-      window.location.href = absoluteUrl;
-      return;
-    }
-    if (isInternalUrl(absoluteUrl)) {
-      if (window.pakeConfig?.new_window) {
-        e.preventDefault();
-        originalWindowOpen.call(window, absoluteUrl, "_blank");
-      }
-      return;
-    }
-    e.preventDefault();
-    handleExternalLink(absoluteUrl);
-  };
+      const linkUrl = new URL(url);
+      const currentUrl = new URL(window.location.href);
 
-  // A new-tab link with no address yet. Some pages give the link its address
-  // during the click and handle the click themselves: Douyin's episode covers
-  // are <a target="_blank"> with no href, their own handler sets the href to
-  // "undefined", switches the video and prevents the default. The click guard
-  // skipped a link with no address, so it kept its _blank target through the
-  // bubble, where Tauri's shell plugin opens whatever address the link has by
-  // then, handled or not: the browser came up at douyin.com/undefined on every
-  // switch, with or without --new-window (the same user's second report,
-  // 2026-11-19; the first fix only held links that had an address when the
-  // click began). The target is taken away for the click, and
-  // openUnhandledBlankLink routes the link if nobody handled it.
-  const holdAddresslessNewTabLink = (e, anchorElement) => {
-    const askedFor = anchorElement.target;
-    anchorElement.target = "_self";
-    pendingBlankLink = { event: e, anchor: anchorElement, url: null };
-    setTimeout(() => {
-      anchorElement.target = askedFor;
-    }, 0);
-  };
+      if (linkUrl.hostname === currentUrl.hostname) return true;
 
-  // An internal link that asks for a new tab (target _blank or _new).
-  //
-  // With --new-window the Rust on_new_window handler opens an in-app window.
-  // Without it, leaving the target untouched lets the native webview
-  // escalate the click to a system-browser "new window".
-  //
-  // Many SPAs (e.g. Plane) tag in-app links with target="_blank" but route
-  // the click themselves via a React onClick that calls preventDefault +
-  // client-side navigation. Forcing a full window.location reload here (and
-  // stopping propagation) would defeat that handler and reload the whole app
-  // on every click. Instead, retarget the link to "_self" so the webview
-  // never opens a browser window, then let the page's own handler run. If
-  // nothing intercepts the click, the default _self navigation keeps it
-  // inside the app.
-  //
-  // With --new-window the link is retargeted for this click as well: left
-  // as _blank, Tauri's shell plugin, whose own click listener on body opens
-  // every target="_blank" link in the system browser without asking whether
-  // the page handled the click, sent the link there even after the page had
-  // (Douyin's episode list: each switch opened douyin.com/undefined in the
-  // browser, a user's report, 2026-11-18). openUnhandledBlankLink, last in
-  // the bubble, opens the in-app window when nobody prevented the click.
-  const keepInternalNewTabLinkInApp = (e, anchorElement, absoluteUrl) => {
-    const askedFor = anchorElement.target;
-    anchorElement.target = "_self";
-    if (window.pakeConfig?.new_window) {
-      pendingBlankLink = { event: e, anchor: anchorElement, url: absoluteUrl };
-      setTimeout(() => {
-        anchorElement.target = askedFor;
-      }, 0);
-    }
-  };
+      // Extract root domain (e.g., bilibili.com from www.bilibili.com)
+      const getRootDomain = (hostname) => {
+        const parts = hostname.split(".");
+        return parts.length >= 2 ? parts.slice(-2).join(".") : hostname;
+      };
 
-  // Cmd-click on macOS and Ctrl-click on Windows and Linux open a link in the
-  // default browser, the app's own site included, as a browser opens one in
-  // a new tab; so does a middle click (a user's request, 2026-11-22). Ctrl on
-  // macOS is a secondary click and stays one. A download link keeps
-  // downloading, and blob: or data: has no browser to go to.
-  const opensInBrowser = (e) =>
-    /mac/i.test(getDesktopPlatform()) ? Boolean(e.metaKey) : Boolean(e.ctrlKey);
-
-  const openLinkInBrowser = (e, anchorElement) => {
-    if (!anchorElement || !anchorElement.href || anchorElement.download) {
+      return (
+        getRootDomain(currentUrl.hostname) === getRootDomain(linkUrl.hostname)
+      );
+    } catch (e) {
       return false;
     }
-    const rawHref = anchorElement.getAttribute("href") || "";
-    if (shouldBypassPakeLinkHandling(rawHref)) return false;
-    let url;
-    try {
-      url = new URL(anchorElement.href);
-    } catch {
-      return false;
-    }
-    if (url.protocol !== "http:" && url.protocol !== "https:") return false;
-    e.preventDefault();
-    e.stopImmediatePropagation();
-    handleExternalLink(url.href);
-    return true;
   };
 
-  const openMiddleClickedLink = (e) => {
-    if (e.button !== 1) return;
-    if (!e.target || typeof e.target.closest !== "function") return;
-    openLinkInBrowser(e, e.target.closest("a"));
+  // Check if URL should be treated as internal based on regex pattern or domain
+  const isInternalUrl = (url) => {
+    // If regex pattern is configured, use it as the primary check
+    if (internalUrlPattern) {
+      try {
+        return internalUrlPattern.test(url);
+      } catch (e) {
+        console.error("[Pake] Error testing internal_url_regex:", e);
+        // Fall back to domain check on error
+        return isSameDomain(url);
+      }
+    }
+    // Default to domain-based check
+    return isSameDomain(url);
   };
 
   const detectAnchorElementClick = (e) => {
@@ -1121,19 +442,6 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     const anchorElement = e.target.closest("a");
 
-    if (anchorElement && nativeDownloadAnchors.has(anchorElement)) return;
-
-    if (opensInBrowser(e) && openLinkInBrowser(e, anchorElement)) return;
-
-    if (
-      anchorElement &&
-      !anchorElement.href &&
-      anchorElement.target === "_blank"
-    ) {
-      holdAddresslessNewTabLink(e, anchorElement);
-      return;
-    }
-
     if (anchorElement && anchorElement.href) {
       const rawHref = anchorElement.getAttribute("href") || "";
       if (shouldBypassPakeLinkHandling(rawHref)) {
@@ -1141,13 +449,7 @@ document.addEventListener("DOMContentLoaded", () => {
       }
 
       const target = anchorElement.target;
-      let hrefUrl;
-      try {
-        hrefUrl = new URL(anchorElement.href);
-      } catch {
-        return;
-      }
-      if (["mailto:", "tel:"].includes(hrefUrl.protocol)) return;
+      const hrefUrl = new URL(anchorElement.href);
       const absoluteUrl = hrefUrl.href;
       let filename = anchorElement.download || getFilenameFromUrl(absoluteUrl);
 
@@ -1183,7 +485,15 @@ document.addEventListener("DOMContentLoaded", () => {
         }
 
         if (isInternalUrl(absoluteUrl)) {
-          keepInternalNewTabLinkInApp(e, anchorElement, absoluteUrl);
+          // With --new-window the Rust on_new_window handler opens an in-app
+          // window; without it, deferring to the native handler sends the
+          // _blank target to the system browser and strands SSO callbacks.
+          // Navigate in place so internal links stay inside the webview.
+          if (!window.pakeConfig?.new_window) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            window.location.href = absoluteUrl;
+          }
           return;
         }
 
@@ -1198,14 +508,6 @@ document.addEventListener("DOMContentLoaded", () => {
           e.preventDefault();
           e.stopImmediatePropagation();
           window.location.href = absoluteUrl;
-          return;
-        }
-
-        // "_new" is one more name for a new tab: a link to the app's own
-        // site stays in the app as a _blank one does, instead of leaving
-        // for the system browser.
-        if (isInternalUrl(absoluteUrl)) {
-          keepInternalNewTabLinkInApp(e, anchorElement, absoluteUrl);
           return;
         }
 
@@ -1226,7 +528,10 @@ document.addEventListener("DOMContentLoaded", () => {
         }
         e.preventDefault();
         e.stopImmediatePropagation();
-        downloadFile(absoluteUrl, filename);
+        const userLanguage = getUserLanguage();
+        invoke("download_file", {
+          params: { url: absoluteUrl, filename, language: userLanguage },
+        });
         return;
       }
 
@@ -1251,25 +556,13 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   };
 
-  window.addEventListener("click", (event) =>
-    handleProtocolLinkClick(event, handleExternalLink),
-  );
-  window.addEventListener("click", openUnhandledBlankLink);
-
-  // Capture web links before site popup handlers route them into the app.
+  // Prevent some special websites from executing in advance, before the click event is triggered.
   document.addEventListener("click", detectAnchorElementClick, true);
-  document.addEventListener("auxclick", openMiddleClickedLink, true);
 
   // Rewrite the window.open function.
   const originalWindowOpen = window.open;
   window.open = function (url, name, specs) {
-    url = normalizePopupUrl(url);
     const normalizedUrl = normalizeAnchorHref(url);
-    // A two-stage popup needs its own WindowProxy. Returning the main window
-    // makes a later popup.location assignment navigate away from the app.
-    if (/^about:blank(?:[?#]|$)/i.test(normalizedUrl)) {
-      return originalWindowOpen.call(window, url, name, specs);
-    }
     if (normalizedUrl.startsWith("#")) {
       window.location.href = new URL(normalizedUrl, window.location.href).href;
       return window;
@@ -1279,41 +572,7 @@ document.addEventListener("DOMContentLoaded", () => {
       return originalWindowOpen.call(window, url, name, specs);
     }
 
-    // A sized sign-in popup, or a sized popup of the app's own site, answers
-    // its opener and closes; it gets a real window on macOS and Windows.
-    if (opensSignInPopups() && requestsPopupWindow(name, specs)) {
-      let popupUrl = "";
-      try {
-        popupUrl = new URL(url, window.location.href).href;
-      } catch (error) {
-        popupUrl = "";
-      }
-      // WebView2 runs this script in subframes too, where the app's own site
-      // is the configured one, not the frame's address.
-      const ownSite = topWindow
-        ? isInternalUrl(popupUrl)
-        : matchesInternalUrl(
-            popupUrl,
-            window.pakeConfig?.url || window.location.href,
-          );
-      if (
-        /^https?:/i.test(popupUrl) &&
-        (window.isAuthPopup(popupUrl, name) ||
-          (!window.pakeConfig?.new_window && ownSite))
-      ) {
-        // Straight to its address, as a browser opens it: the native handler
-        // builds a sized popup under every setting. Opening it blank first
-        // and then sending it there lost the opener on sites that set
-        // Cross-Origin-Opener-Policy (X does): WebKit keeps a popup with its
-        // opener across that policy only on the popup's first navigation.
-        const popup = originalWindowOpen.call(window, popupUrl, name, specs);
-        if (popup) return popup;
-      }
-    }
-
-    // Every other sign-in window.open: no size, noopener, a _self target, a
-    // popup the engine refused, and all of them on Linux. macOS and Linux
-    // continue in the current window, Windows asks for a native popup first.
+    // Avoid macOS WebKit auth-popup crashes by navigating auth URLs in-place.
     if (window.isAuthPopup(url, name)) {
       try {
         const baseUrl = window.location.origin + window.location.pathname;
@@ -1352,46 +611,361 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   };
 
-  if (topWindow) {
-    // The sender is untrusted even when it belongs to this webview. This bridge
-    // may only open external links, never navigate the top page or create auth
-    // windows on a sandboxed frame's behalf.
-    openFrameLink = (url) => {
-      if (
-        forceInternalNavigation ||
-        isInternalUrl(url) ||
-        window.isAuthLink(url)
-      ) {
-        return;
-      }
-      handleExternalLink(url);
-    };
-    for (const { source, href } of pendingFrameLinks.splice(0)) {
-      routeFrameLink(source, href);
-    }
-
-    // Set the default zoom, There are problems with Loop without using try-catch.
-    try {
-      setDefaultZoom();
-    } catch (e) {
-      console.log(e);
-    }
+  // Set the default zoom, There are problems with Loop without using try-catch.
+  try {
+    setDefaultZoom();
+  } catch (e) {
+    console.log(e);
   }
 
-  // Fix Chinese input method "Enter" on Safari.
-  // WebKit flags a keydown the input method consumed with keyCode 229, and the
-  // Enter that confirms a candidate arrives after compositionend. keyCode 229
-  // is needed here because isComposing can already be false on that keydown.
-  // stopPropagation, not preventDefault, so the input method can still commit.
-  // Only Enter is held back; other composing keys still reach editors.
+  // Fix Chinese input method "Enter" on Safari
   document.addEventListener(
     "keydown",
     (e) => {
-      const isImeEnter = e.key === "Enter" && e.keyCode === 229;
-      if (isImeEnter || e.key === "Process") e.stopPropagation();
+      if (e.key === "Process") e.stopPropagation();
     },
     true,
   );
+
+  // Language detection and texts
+  const isChinese = isChineseLanguage();
+
+  const menuTexts = {
+    // Media operations
+    downloadImage: isChinese ? "下载图片" : "Download Image",
+    downloadVideo: isChinese ? "下载视频" : "Download Video",
+    downloadFile: isChinese ? "下载文件" : "Download File",
+    copyAddress: isChinese ? "复制地址" : "Copy Address",
+    openInBrowser: isChinese ? "浏览器打开" : "Open in Browser",
+  };
+
+  // Menu theme configuration
+  const MENU_THEMES = {
+    dark: {
+      menu: {
+        background: "#2d2d2d",
+        border: "1px solid #404040",
+        color: "#ffffff",
+        shadow: "0 4px 16px rgba(0, 0, 0, 0.4)",
+      },
+      item: {
+        divider: "#404040",
+        hoverBg: "#404040",
+      },
+    },
+    light: {
+      menu: {
+        background: "#ffffff",
+        border: "1px solid #e0e0e0",
+        color: "#333333",
+        shadow: "0 4px 16px rgba(0, 0, 0, 0.15)",
+      },
+      item: {
+        divider: "#f0f0f0",
+        hoverBg: "#d0d0d0",
+      },
+    },
+  };
+
+  // Theme detection and menu styles
+  function getTheme() {
+    const prefersDark = window.matchMedia(
+      "(prefers-color-scheme: dark)",
+    ).matches;
+    return prefersDark ? "dark" : "light";
+  }
+
+  function getMenuStyles(theme = getTheme()) {
+    return MENU_THEMES[theme] || MENU_THEMES.light;
+  }
+
+  // Menu configuration constants
+  const MENU_CONFIG = {
+    id: "pake-context-menu",
+    minWidth: "120px", // Compact width for better UX
+    borderRadius: "6px", // Slightly more rounded for modern look
+    fontSize: "13px",
+    zIndex: "999999",
+    fontFamily:
+      "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
+    // Menu item dimensions
+    itemPadding: "8px 16px", // Increased vertical padding for better comfort
+    itemLineHeight: "1.2",
+    itemBorderRadius: "3px", // Subtle rounded corners for menu items
+    itemTransition: "background-color 0.1s ease",
+  };
+
+  // Create custom context menu
+  function createContextMenu() {
+    const contextMenu = document.createElement("div");
+    contextMenu.id = MENU_CONFIG.id;
+    const styles = getMenuStyles();
+
+    contextMenu.style.cssText = `
+      position: fixed;
+      background: ${styles.menu.background};
+      border: ${styles.menu.border};
+      border-radius: ${MENU_CONFIG.borderRadius};
+      box-shadow: ${styles.menu.shadow};
+      padding: 4px 0;
+      min-width: ${MENU_CONFIG.minWidth};
+      font-family: ${MENU_CONFIG.fontFamily};
+      font-size: ${MENU_CONFIG.fontSize};
+      color: ${styles.menu.color};
+      z-index: ${MENU_CONFIG.zIndex};
+      display: none;
+      user-select: none;
+    `;
+    document.body.appendChild(contextMenu);
+    return contextMenu;
+  }
+
+  function createMenuItem(text, onClick, divider = false) {
+    const item = document.createElement("div");
+    const styles = getMenuStyles();
+
+    item.style.cssText = `
+      padding: ${MENU_CONFIG.itemPadding};
+      cursor: pointer;
+      user-select: none;
+      font-weight: 400;
+      line-height: ${MENU_CONFIG.itemLineHeight};
+      transition: ${MENU_CONFIG.itemTransition};
+      white-space: nowrap;
+      border-radius: ${MENU_CONFIG.itemBorderRadius};
+      margin: 2px 4px;
+      border-bottom: ${divider ? `1px solid ${styles.item.divider}` : "none"};
+    `;
+    item.textContent = text;
+
+    item.addEventListener("mouseenter", () => {
+      item.style.backgroundColor = styles.item.hoverBg;
+    });
+
+    item.addEventListener("mouseleave", () => {
+      item.style.backgroundColor = "transparent";
+    });
+
+    item.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      onClick();
+      hideContextMenu();
+    });
+
+    return item;
+  }
+
+  function showContextMenu(x, y, items) {
+    let contextMenu = document.getElementById(MENU_CONFIG.id);
+
+    // Always recreate menu to ensure theme is up-to-date
+    if (contextMenu) {
+      contextMenu.remove();
+    }
+    contextMenu = createContextMenu();
+
+    items.forEach((item) => {
+      contextMenu.appendChild(item);
+    });
+
+    contextMenu.style.left = x + "px";
+    contextMenu.style.top = y + "px";
+    contextMenu.style.display = "block";
+
+    // Adjust position if menu goes off screen
+    const rect = contextMenu.getBoundingClientRect();
+    if (rect.right > window.innerWidth) {
+      contextMenu.style.left = x - rect.width + "px";
+    }
+    if (rect.bottom > window.innerHeight) {
+      contextMenu.style.top = y - rect.height + "px";
+    }
+  }
+
+  function hideContextMenu() {
+    const contextMenu = document.getElementById(MENU_CONFIG.id);
+    if (contextMenu) {
+      contextMenu.style.display = "none";
+    }
+  }
+
+  function downloadImage(imageUrl) {
+    // Convert relative URLs to absolute
+    if (imageUrl.startsWith("/")) {
+      imageUrl = window.location.origin + imageUrl;
+    } else if (imageUrl.startsWith("./")) {
+      imageUrl = new URL(imageUrl, window.location.href).href;
+    } else if (
+      !imageUrl.startsWith("http") &&
+      !imageUrl.startsWith("data:") &&
+      !imageUrl.startsWith("blob:")
+    ) {
+      imageUrl = new URL(imageUrl, window.location.href).href;
+    }
+
+    // Generate filename from URL
+    const filename = getFilenameFromUrl(imageUrl) || "image";
+
+    // Handle different URL types
+    if (isSpecialDownload(imageUrl)) {
+      // Download blob:/data: natively so it works under strict CSP; the Rust
+      // on_download handler saves it to the Downloads folder.
+      triggerNativeDownload(imageUrl, filename);
+    } else {
+      // Regular HTTP(S) image
+      const userLanguage = getUserLanguage();
+      invoke("download_file", {
+        params: {
+          url: imageUrl,
+          filename: filename,
+          language: userLanguage,
+        },
+      }).catch((error) => {
+        console.error("Failed to download image:", filename, error);
+        showDownloadError(filename);
+      });
+    }
+  }
+
+  // Check if element is media (image or video)
+  function getMediaInfo(target) {
+    // Check for img tags
+    if (target.tagName.toLowerCase() === "img") {
+      return { isMedia: true, url: target.src, type: "image" };
+    }
+
+    // Check for video tags
+    if (target.tagName.toLowerCase() === "video") {
+      return {
+        isMedia: true,
+        url: target.src || target.currentSrc,
+        type: "video",
+      };
+    }
+
+    // Check for elements with background images
+    if (target.style && target.style.backgroundImage) {
+      const bgImage = target.style.backgroundImage;
+      const urlMatch = bgImage.match(/url\(["']?([^"')]+)["']?\)/);
+      if (urlMatch) {
+        return { isMedia: true, url: urlMatch[1], type: "image" };
+      }
+    }
+
+    // Check for parent elements with background images
+    const parentWithBg =
+      target && typeof target.closest === "function"
+        ? target.closest('[style*="background-image"]')
+        : null;
+    if (parentWithBg) {
+      const bgImage = parentWithBg.style.backgroundImage;
+      const urlMatch = bgImage.match(/url\(["']?([^"')]+)["']?\)/);
+      if (urlMatch) {
+        return { isMedia: true, url: urlMatch[1], type: "image" };
+      }
+    }
+
+    return { isMedia: false, url: "", type: "" };
+  }
+
+  // Simplified menu builder
+  function buildMenuItems(type, data) {
+    const userLanguage = getUserLanguage();
+    const items = [];
+
+    switch (type) {
+      case "media":
+        const downloadText =
+          data.type === "image"
+            ? menuTexts.downloadImage
+            : menuTexts.downloadVideo;
+        items.push(
+          createMenuItem(downloadText, () => downloadImage(data.url)),
+          createMenuItem(menuTexts.copyAddress, () =>
+            navigator.clipboard.writeText(data.url),
+          ),
+          createMenuItem(menuTexts.openInBrowser, () =>
+            invoke("plugin:shell|open", { path: data.url }),
+          ),
+        );
+        break;
+
+      case "link":
+        if (data.isFile) {
+          items.push(
+            createMenuItem(menuTexts.downloadFile, () => {
+              const filename = getFilenameFromUrl(data.url);
+              invoke("download_file", {
+                params: { url: data.url, filename, language: userLanguage },
+              }).catch((error) => {
+                console.error("Failed to download file:", filename, error);
+                showDownloadError(filename);
+              });
+            }),
+          );
+        }
+        items.push(
+          createMenuItem(menuTexts.copyAddress, () =>
+            navigator.clipboard.writeText(data.url),
+          ),
+          createMenuItem(menuTexts.openInBrowser, () =>
+            invoke("plugin:shell|open", { path: data.url }),
+          ),
+        );
+        break;
+    }
+
+    return items;
+  }
+
+  // Handle right-click context menu
+  document.addEventListener(
+    "contextmenu",
+    function (event) {
+      const target = event.target;
+
+      // Check for media elements (images/videos)
+      const mediaInfo = getMediaInfo(target);
+
+      // Check for links (but not if it's media)
+      const linkElement =
+        target && typeof target.closest === "function"
+          ? target.closest("a")
+          : null;
+      const isLink = linkElement && linkElement.href && !mediaInfo.isMedia;
+
+      // Only show custom menu for media or links
+      if (mediaInfo.isMedia || isLink) {
+        event.preventDefault();
+        event.stopPropagation();
+
+        let menuItems = [];
+
+        if (mediaInfo.isMedia) {
+          menuItems = buildMenuItems("media", mediaInfo);
+        } else if (isLink) {
+          const linkUrl = linkElement.href;
+          menuItems = buildMenuItems("link", {
+            url: linkUrl,
+            isFile: isDownloadableFile(linkUrl),
+          });
+        }
+
+        showContextMenu(event.clientX, event.clientY, menuItems);
+      }
+      // For all other elements, let browser's default context menu handle it
+    },
+    true,
+  );
+
+  // Hide context menu when clicking elsewhere
+  document.addEventListener("click", hideContextMenu);
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      hideContextMenu();
+    }
+  });
 });
 
 // Bridge the Web Notification + Web Badging APIs to Pake's Rust commands so
@@ -1400,28 +974,12 @@ document.addEventListener("DOMContentLoaded", () => {
 // for DOMContentLoaded so feature-detection on Notification/setAppBadge
 // returns the polyfill before site scripts run.
 (function () {
-  if (!isTopWindow()) return;
-  const invoke = window.__PAKE_NATIVE__?.core?.invoke;
+  const invoke = window.__TAURI__?.core?.invoke;
   if (!invoke) return;
-  if (typeof EventTarget !== "function" || typeof Event !== "function") return;
-
-  let NotificationEventTarget = EventTarget;
-  try {
-    new EventTarget();
-  } catch (_) {
-    // Safari before 14 exposes EventTarget but its constructor throws. A
-    // fragment already has native event state and keeps event.target exact.
-    NotificationEventTarget = class extends EventTarget {
-      constructor() {
-        return Object.setPrototypeOf(
-          document.createDocumentFragment(),
-          new.target.prototype,
-        );
-      }
-    };
-  }
 
   let permVal = "granted";
+  let lastNotifTime = 0;
+  let lastNotif = null;
   // Pages that drive the badge directly via setAppBadge own its lifecycle;
   // notifications-driven counts auto-clear on the next user interaction.
   let pageManagedBadge = false;
@@ -1451,53 +1009,14 @@ document.addEventListener("DOMContentLoaded", () => {
     return invoke("increment_dock_badge").catch(() => {});
   };
 
-  // Notification click routing.
-  //
-  // On macOS the native center reports which notification was clicked and calls
-  // __pakeNotificationClick with its exact id (see app/notification.rs).
-  // Elsewhere the platform tells us nothing, so we approximate: a window that
-  // regains focus shortly after a notification arrived while it was in the
-  // background is treated as a click on that notification. The approximation is
-  // deliberately narrow -- one shot, time-limited, and cancelled by any in-page
-  // interaction -- because it cannot tell a notification click apart from the
-  // user switching back by hand.
-  const FOCUS_CLICK_WINDOW_MS = 60000;
-  const MAX_TRACKED_NOTIFICATIONS = 200;
-  const liveNotifications = new Map();
-  let notifSeq = 0;
-  let pendingFocusClick = null;
-  let interactionSeq = 0;
-
-  const withdrawNotification = (id) =>
-    invoke("close_notification", { id }).catch((error) => {
-      console.warn("[Pake] Failed to withdraw notification:", error);
-    });
-
-  const forgetNotification = (id) => {
-    liveNotifications.delete(id);
-    if (pendingFocusClick?.id === id) pendingFocusClick = null;
-  };
-
-  const clickNotification = (id) => {
-    const notif = liveNotifications.get(id);
-    if (!notif) return;
-    pendingFocusClick = null;
-    notif.dispatchEvent(new Event("click"));
-  };
-
   window.addEventListener("focus", () => {
-    interactionSeq++;
-    const pending = pendingFocusClick;
-    pendingFocusClick = null;
-    if (!pending || Date.now() - pending.at > FOCUS_CLICK_WINDOW_MS) return;
-    clickNotification(pending.id);
+    if (lastNotif?.onclick && Date.now() - lastNotifTime < 5000) {
+      lastNotif.onclick(new Event("click"));
+      lastNotif = null;
+    }
   });
 
   const clearAutoBadge = () => {
-    interactionSeq++;
-    // A real interaction means the user is already reading the page, so a later
-    // focus is an app switch rather than a notification click.
-    pendingFocusClick = null;
     if (pageManagedBadge || !autoBadgeActive) return;
     autoBadgeActive = false;
     clearBadge();
@@ -1505,140 +1024,35 @@ document.addEventListener("DOMContentLoaded", () => {
   document.addEventListener("click", clearAutoBadge, true);
   document.addEventListener("keydown", clearAutoBadge, true);
 
-  // A real EventTarget, not a bare object with an onclick slot: pages commonly
-  // register their routing with addEventListener("click"), and the click
-  // handler needs event.target to be the notification it fired for.
-  class PakeNotification extends NotificationEventTarget {
-    constructor(title, options) {
-      super();
-      const opts = options || {};
-      Object.defineProperty(this, "_handlers", {
-        value: new Map(),
-        enumerable: false,
+  const wrappedNotification = function (title, options) {
+    const body = options?.body || "";
+    let icon = options?.icon || "";
+    if (icon.startsWith("/")) {
+      icon = window.location.origin + icon;
+    }
+
+    const notif = {
+      onclick: null,
+      onclose: null,
+      onshow: null,
+      onerror: null,
+      close: () => {},
+    };
+
+    lastNotifTime = Date.now();
+    lastNotif = notif;
+    invoke("send_notification", { params: { title, body, icon } })
+      .then(() => incrementAutoBadge())
+      .then(() => {
+        if (notif.onshow) notif.onshow(new Event("show"));
       });
 
-      this.title = title === undefined ? "" : String(title);
-      this.body = opts.body ?? "";
-      this.tag = opts.tag ?? "";
-      this.data = opts.data ?? null;
-      this.dir = opts.dir ?? "auto";
-      this.lang = opts.lang ?? "";
-      this.silent = opts.silent ?? false;
-      this.requireInteraction = opts.requireInteraction ?? false;
-      this.timestamp = opts.timestamp ?? Date.now();
-
-      let icon = opts.icon || "";
-      if (icon.startsWith("/")) {
-        icon = window.location.origin + icon;
-      }
-      this.icon = icon;
-
-      // Must match the id charset validated in app/notification.rs.
-      const id = `pake-${++notifSeq}-${Math.random().toString(36).slice(2, 10)}`;
-      Object.defineProperty(this, "_id", { value: id, enumerable: false });
-
-      // A new notification with the same tag replaces the previous one, which
-      // must therefore stop being a click target.
-      if (this.tag) {
-        for (const other of liveNotifications.values()) {
-          if (other.tag === this.tag) other.close();
-        }
-      }
-      liveNotifications.set(id, this);
-      while (liveNotifications.size > MAX_TRACKED_NOTIFICATIONS) {
-        liveNotifications.values().next().value.close();
-      }
-
-      const raisedInBackground =
-        typeof document.hasFocus === "function" ? !document.hasFocus() : true;
-      const raisedAt = Date.now();
-      const raisedAfterInteraction = interactionSeq;
-      const sequence = notifSeq;
-      // Clear the older candidate immediately, rather than when this IPC reply
-      // arrives. Replies and native delivery may complete out of order.
-      pendingFocusClick = null;
-
-      invoke("send_notification", {
-        params: {
-          id,
-          title: this.title,
-          body: this.body,
-          icon: this.icon,
-          silent: this.silent,
-        },
-      })
-        .then((outcome) => {
-          if (liveNotifications.get(id) !== this) {
-            // close/replacement may precede native delivery. Withdraw again
-            // after its acknowledgement, using this object's unique id.
-            return withdrawNotification(id);
-          }
-          const unread = raisedAfterInteraction === interactionSeq;
-          // Another window already raised this exact message, so nothing was
-          // shown: no click can arrive, and counting it would multiply the
-          // badge by the number of windows.
-          if (outcome?.suppressed) {
-            forgetNotification(id);
-            // The dock badge is shared, and the window that raised the copy
-            // counted it. Reading here must still clear it.
-            if (unread && !pageManagedBadge) autoBadgeActive = true;
-            return undefined;
-          }
-          if (
-            unread &&
-            sequence === notifSeq &&
-            raisedInBackground &&
-            !outcome?.nativeClick
-          ) {
-            pendingFocusClick = { id, at: raisedAt };
-          }
-          this.dispatchEvent(new Event("show"));
-          if (unread) return incrementAutoBadge();
-        })
-        .catch(() => {
-          if (liveNotifications.get(id) !== this) return;
-          forgetNotification(id);
-          this.dispatchEvent(new Event("error"));
-        });
-    }
-
-    close() {
-      if (liveNotifications.get(this._id) !== this) return;
-      forgetNotification(this._id);
-      withdrawNotification(this._id);
-      // Notification events are tasks. A synchronous close handler can create
-      // another same-tag notification while the constructor is replacing it.
-      setTimeout(() => this.dispatchEvent(new Event("close")), 0);
-    }
-  }
-
-  for (const type of ["click", "close", "show", "error"]) {
-    Object.defineProperty(PakeNotification.prototype, `on${type}`, {
-      configurable: true,
-      enumerable: true,
-      get() {
-        return this._handlers.get(type) || null;
-      },
-      set(handler) {
-        const previous = this._handlers.get(type);
-        if (previous) this.removeEventListener(type, previous);
-        if (typeof handler === "function") {
-          this._handlers.set(type, handler);
-          this.addEventListener(type, handler);
-        } else {
-          this._handlers.delete(type);
-        }
-      },
-    });
-  }
-
-  PakeNotification.requestPermission = (callback) => {
-    if (typeof callback === "function") callback(permVal);
-    return Promise.resolve(permVal);
+    return notif;
   };
-  Object.defineProperty(PakeNotification, "permission", {
+
+  wrappedNotification.requestPermission = async () => "granted";
+  Object.defineProperty(wrappedNotification, "permission", {
     enumerable: true,
-    configurable: true,
     get: () => permVal,
     set: (v) => {
       permVal = v;
@@ -1649,15 +1063,7 @@ document.addEventListener("DOMContentLoaded", () => {
     Object.defineProperty(window, "Notification", {
       configurable: true,
       writable: true,
-      value: PakeNotification,
-    });
-  } catch (_) {}
-
-  try {
-    Object.defineProperty(window, "__pakeNotificationClick", {
-      configurable: true,
-      writable: true,
-      value: clickNotification,
+      value: wrappedNotification,
     });
   } catch (_) {}
 
@@ -1699,10 +1105,7 @@ document.addEventListener("DOMContentLoaded", () => {
 })();
 
 function setDefaultZoom() {
-  let htmlZoom = null;
-  try {
-    htmlZoom = window.localStorage.getItem("htmlZoom");
-  } catch {}
+  const htmlZoom = window.localStorage.getItem("htmlZoom");
   if (htmlZoom) {
     setZoom(htmlZoom);
   } else if (window.pakeConfig?.zoom && window.pakeConfig.zoom !== 100) {
@@ -1710,65 +1113,41 @@ function setDefaultZoom() {
   }
 }
 
-// Browsers decode the last URL path segment when naming a download. Keep the
-// encoded form when decoding fails or yields a path separator, a character
-// Windows rejects in file names, or a control/format character.
-function decodeFilenameSegment(segment) {
-  try {
-    const decoded = decodeURIComponent(segment);
-    return /[\\/:*?"<>|\p{Cc}\p{Cf}]/u.test(decoded) ? segment : decoded;
-  } catch (e) {
-    return segment;
-  }
-}
-
 function getFilenameFromUrl(url) {
-  const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-
-  if (typeof url === "string" && url.startsWith("data:")) {
-    // Read only the MIME type: stop at ';' (params) or ',' (data), whichever
-    // comes first, so the encoding or payload never leaks into the extension.
-    const semicolon = url.indexOf(";");
-    const comma = url.indexOf(",");
-    let end = url.length;
-    if (semicolon !== -1) end = Math.min(end, semicolon);
-    if (comma !== -1) end = Math.min(end, comma);
-    const mime = url.substring(5, end).toLowerCase();
-    if (mime.startsWith("image/")) {
-      let ext = mime.substring(6).split("+")[0] || "png";
-      if (ext === "jpeg") ext = "jpg";
-      return `image-${timestamp}.${ext}`;
-    }
-    const subtype = mime.includes("/") ? mime.split("/")[1].split("+")[0] : "";
-    const dataExtMap = {
-      pdf: "pdf",
-      zip: "zip",
-      csv: "csv",
-      json: "json",
-      plain: "txt",
-      xml: "xml",
-      html: "html",
-    };
-    const mapped = dataExtMap[subtype];
-    return mapped ? `download-${timestamp}.${mapped}` : `download-${timestamp}`;
-  }
-
   try {
-    const parsedUrl = new URL(url);
-    const urlPath = parsedUrl.pathname;
-    const rawSegment = decodeFilenameSegment(
-      urlPath.substring(urlPath.lastIndexOf("/") + 1),
-    ).trim();
-    const segment = rawSegment === "." || rawSegment === ".." ? "" : rawSegment;
+    const urlPath = new URL(url).pathname;
+    let filename = urlPath.substring(urlPath.lastIndexOf("/") + 1);
 
-    if (segment && segment.includes(".") && !segment.startsWith(".")) {
-      return segment;
+    // If no filename or no extension, generate one
+    if (!filename || !filename.includes(".")) {
+      const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+
+      // Detect image type from URL or data URI
+      if (url.startsWith("data:image/")) {
+        const mimeType = url.substring(11, url.indexOf(";"));
+        filename = `image-${timestamp}.${mimeType}`;
+      } else {
+        // Default to common image extensions based on common patterns
+        if (url.includes("jpg") || url.includes("jpeg")) {
+          filename = `image-${timestamp}.jpg`;
+        } else if (url.includes("png")) {
+          filename = `image-${timestamp}.png`;
+        } else if (url.includes("gif")) {
+          filename = `image-${timestamp}.gif`;
+        } else if (url.includes("webp")) {
+          filename = `image-${timestamp}.webp`;
+        } else if (url.includes("svg")) {
+          filename = `image-${timestamp}.svg`;
+        } else {
+          filename = `image-${timestamp}.png`; // default
+        }
+      }
     }
 
-    // Leave extensionless link downloads without a fake .png suffix so the
-    // Rust download handler can apply Content-Disposition or Content-Type.
-    return segment || `download-${timestamp}`;
+    return filename;
   } catch (e) {
-    return `download-${timestamp}`;
+    // Fallback for invalid URLs
+    const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+    return `image-${timestamp}.png`;
   }
 }

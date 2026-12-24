@@ -10,13 +10,12 @@
     "strict": true,
     "skipLibCheck": true,
     "noImplicitAny": true,
-    "moduleResolution": "bundler",
+    "moduleResolution": "node",
     "sourceMap": true,
     "outDir": "dist",
-    "rootDir": ".",
+    "baseUrl": ".",
     "paths": {
-      "@/*": ["./bin/*"],
-      "psl": ["./node_modules/psl/types/index.d.ts"]
+      "@/*": ["bin/*"]
     }
   },
   "include": ["bin/**/*"]

@@ -1,9 +1,14 @@
 {
   "productName": "Weekly",
   "identifier": "com.pake.weekly",
-  "version": "3.23.0",
+  "version": "3.13.0",
   "app": {
-    "withGlobalTauri": false,
+    "withGlobalTauri": true,
+    "trayIcon": {
+      "iconPath": "png/weekly_512.png",
+      "iconAsTemplate": false,
+      "id": "pake-tray"
+    },
     "security": {
       "headers": {},
       "csp": null

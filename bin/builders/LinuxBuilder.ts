@@ -1,10 +1,9 @@
 import path from 'path';
-import os from 'os';
 import fsExtra from 'fs-extra';
 import BaseBuilder from './BaseBuilder';
 import { PakeAppOptions } from '@/types';
-import { shellExec, type ShellCommand } from '@/utils/shell';
-import { execa } from 'execa';
+import tauriConfig from '@/helpers/tauriConfig';
+import { shellExec } from '@/utils/shell';
 import { generateLinuxPackageName } from '@/utils/name';
 import {
   LINUX_TARGET_TYPES,
@@ -12,20 +11,18 @@ import {
   needsTemporaryDebForZst,
 } from '@/utils/targets';
 import logger from '@/options/logger';
-import { detectPackageManager } from './env';
 
 export default class LinuxBuilder extends BaseBuilder {
   private buildFormat: string;
   private buildArch: string;
   private currentBuildType: string = '';
-  private compiled = false;
 
   constructor(options: PakeAppOptions) {
     super(options);
 
     const target = options.targets || 'deb';
     if (target.includes('-arm64')) {
-      this.buildFormat = target.replace(/-arm64/g, '');
+      this.buildFormat = target.replace('-arm64', '');
       this.buildArch = 'arm64';
     } else {
       this.buildFormat = target;
@@ -35,13 +32,9 @@ export default class LinuxBuilder extends BaseBuilder {
     this.options.targets = this.buildFormat;
   }
 
-  getReportArch(): string {
-    return this.buildArch;
-  }
-
   getFileName() {
     const { name = 'pake-app', targets } = this.options;
-    const version = this.options.appVersion;
+    const version = tauriConfig.version;
     const buildType =
       this.currentBuildType || targets.split(',').map((t) => t.trim())[0];
 
@@ -49,10 +42,18 @@ export default class LinuxBuilder extends BaseBuilder {
     if (this.buildArch === 'arm64') {
       arch =
         buildType === 'rpm' || buildType === 'appimage' ? 'aarch64' : 'arm64';
-    } else if (this.buildArch === 'x64') {
-      arch = buildType === 'rpm' ? 'x86_64' : 'amd64';
     } else {
-      arch = this.buildArch;
+      if (this.buildArch === 'x64') {
+        arch = buildType === 'rpm' ? 'x86_64' : 'amd64';
+      } else {
+        arch = this.buildArch;
+        if (
+          this.buildArch === 'arm64' &&
+          (buildType === 'rpm' || buildType === 'appimage')
+        ) {
+          arch = 'aarch64';
+        }
+      }
     }
 
     if (this.currentBuildType === 'rpm') {
@@ -63,8 +64,6 @@ export default class LinuxBuilder extends BaseBuilder {
   }
 
   async build(url: string) {
-    this.compiled = false;
-    this.currentBuildType = '';
     // --no-bundle: build the executable once with no per-format packaging loop.
     if (this.options.bundle === false) {
       await this.buildAndCopy(url, 'deb');
@@ -78,14 +77,6 @@ export default class LinuxBuilder extends BaseBuilder {
       );
     }
     const useTemporaryDebForZst = needsTemporaryDebForZst(targets);
-
-    if (targets.length > 1) {
-      await this.prepareBuild(url);
-      const command = this.getBuildCommand(await detectPackageManager());
-      command.args.push('--no-bundle');
-      await this.runBuildCommand(command, 'compile');
-      this.compiled = true;
-    }
 
     // With a single explicit target, fail fast. With multiple targets (the
     // distro-aware default, or an explicit comma list) keep building the rest
@@ -142,7 +133,7 @@ export default class LinuxBuilder extends BaseBuilder {
     ];
     for (const { tool, pacmanPackage } of requiredTools) {
       try {
-        await execa(tool, ['--version'], { stdio: 'ignore' });
+        await shellExec(`command -v ${tool} >/dev/null 2>&1`);
       } catch {
         throw new Error(
           `Building a zst package requires "${tool}". Install it first, e.g. "sudo pacman -S ${pacmanPackage}".`,
@@ -158,25 +149,23 @@ export default class LinuxBuilder extends BaseBuilder {
   }) {
     const { name = 'pake-app' } = this.options;
     const packageName = generateLinuxPackageName(name);
-    const version = this.options.appVersion;
+    const version = tauriConfig.version;
     const arch = this.buildArch === 'arm64' ? 'aarch64' : 'x86_64';
     const debPath = path.resolve(`${name}.deb`);
     const packagePath = path.resolve(
       `${name}-${version}-1-${arch}.pkg.tar.zst`,
     );
-    await this.ensureArchPackagingTools();
-    const workDir = await fsExtra.mkdtemp(path.join(os.tmpdir(), 'pake-arch-'));
+    const workDir = path.resolve('.pake-arch-package');
     const dataDir = path.join(workDir, 'data');
     const controlDir = path.join(workDir, 'control');
 
+    await this.ensureArchPackagingTools();
+    await fsExtra.remove(workDir);
+    await fsExtra.ensureDir(dataDir);
+    await fsExtra.ensureDir(controlDir);
+
     try {
-      await fsExtra.ensureDir(dataDir);
-      await fsExtra.ensureDir(controlDir);
-      await shellExec({
-        executable: 'ar',
-        args: ['x', debPath],
-        cwd: controlDir,
-      });
+      await shellExec(`cd "${controlDir}" && ar x "${debPath}"`);
       const dataArchive = (await fsExtra.readdir(controlDir)).find((file) =>
         file.startsWith('data.tar'),
       );
@@ -184,11 +173,22 @@ export default class LinuxBuilder extends BaseBuilder {
         throw new Error(`Could not find data.tar payload in ${debPath}`);
       }
 
-      await shellExec({
-        executable: 'tar',
-        args: ['-xf', path.join(controlDir, dataArchive), '-C', dataDir],
-      });
-      const installedSize = await this.getPathSize(dataDir);
+      await shellExec(
+        `tar -xf "${path.join(controlDir, dataArchive)}" -C "${dataDir}"`,
+      );
+      // Drop the desktop entry auto-generated by the Tauri deb bundler;
+      // the payload already ships Pake's own com.pake.<name>.desktop.
+      await fsExtra.remove(
+        path.join(
+          dataDir,
+          'usr',
+          'share',
+          'applications',
+          `${packageName}.desktop`,
+        ),
+      );
+
+      const installedSize = await this.getDirectorySize(dataDir);
       const pkgInfo = `pkgname = ${packageName}
 pkgbase = ${packageName}
 pkgver = ${version}-1
@@ -227,62 +227,41 @@ post_remove() {
 }
 `,
       );
-      await shellExec({
-        executable: 'bsdtar',
-        args: [
-          '--zstd',
-          '-cf',
-          packagePath,
-          '-C',
-          dataDir,
-          '.PKGINFO',
-          '.INSTALL',
-          'usr',
-        ],
-      });
-      await this.recordArtifact(packagePath, 'zst');
+      await shellExec(
+        `bsdtar --zstd -cf "${packagePath}" -C "${dataDir}" .PKGINFO .INSTALL usr`,
+      );
       logger.success('✔ Build success!');
       logger.success('✔ App installer located in', packagePath);
     } finally {
       if (removeSourceDeb) {
         await fsExtra.remove(debPath);
-        this.removeArtifact(debPath);
       }
       await fsExtra.remove(workDir);
     }
   }
 
+  private async getDirectorySize(directory: string): Promise<number> {
+    let size = 0;
+    for (const entry of await fsExtra.readdir(directory, {
+      withFileTypes: true,
+    })) {
+      const entryPath = path.join(directory, entry.name);
+      if (entry.isDirectory()) {
+        size += await this.getDirectorySize(entryPath);
+      } else if (entry.isFile()) {
+        size += (await fsExtra.stat(entryPath)).size;
+      }
+    }
+    return size;
+  }
+
   // Override buildAndCopy to ensure currentBuildType is synced if called directly, though the loop above handles it most of the time.
   async buildAndCopy(url: string, target: string, logSuccess = true) {
     this.currentBuildType = target;
-    if (!this.compiled) {
-      await super.buildAndCopy(url, target, logSuccess);
-      return;
-    }
-    const packageManager = await detectPackageManager();
-    const args = ['run', 'tauri'];
-    if (packageManager === 'npm') args.push('--');
-    args.push(
-      'bundle',
-      '--config',
-      path.join('src-tauri', '.pake', 'tauri.conf.json'),
-    );
-    args.push(
-      '--bundles',
-      target,
-      '--features',
-      this.getBuildFeatures().join(','),
-    );
-    if (this.options.debug) args.push('--debug');
-    if (this.options.debug || target === 'appimage' || process.env.PAKE_VERBOSE)
-      args.push('--verbose');
-    if (this.buildArch === 'arm64')
-      args.push('--target', this.getTauriTarget('arm64', 'linux')!);
-    await this.runBuildCommand({ executable: packageManager, args }, target);
-    await this.copyBuildArtifacts(target, logSuccess);
+    await super.buildAndCopy(url, target, logSuccess);
   }
 
-  protected getBuildCommand(packageManager: string = 'pnpm'): ShellCommand {
+  protected getBuildCommand(packageManager: string = 'pnpm'): string {
     const configPath = path.join('src-tauri', '.pake', 'tauri.conf.json');
 
     const buildTarget =
@@ -290,7 +269,7 @@ post_remove() {
         ? (this.getTauriTarget(this.buildArch, 'linux') ?? undefined)
         : undefined;
 
-    const fullCommand = this.buildBaseCommand(
+    let fullCommand = this.buildBaseCommand(
       packageManager,
       configPath,
       buildTarget,
@@ -299,12 +278,11 @@ post_remove() {
     // --no-bundle: build the executable only, skipping .deb/.rpm/.appimage
     // packaging entirely (e.g. RPM-based distros where the bundler aborts).
     if (this.options.bundle === false) {
-      fullCommand.args.push('--no-bundle');
-      return fullCommand;
+      return `${fullCommand} --no-bundle`;
     }
 
     if (this.currentBuildType) {
-      fullCommand.args.push('--bundles', this.currentBuildType);
+      fullCommand += ` --bundles ${this.currentBuildType}`;
     }
 
     // Enable verbose output for AppImage builds when debugging or PAKE_VERBOSE is set.
@@ -316,7 +294,7 @@ post_remove() {
         this.options.debug ||
         process.env.PAKE_VERBOSE)
     ) {
-      fullCommand.args.push('--verbose');
+      fullCommand += ' --verbose';
     }
 
     return fullCommand;
