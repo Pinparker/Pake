@@ -22,6 +22,7 @@ import {
   detectPackageManager,
   getBuildEnvironment,
   getInstallCommand,
+  getPanicStrategyEnvironment,
 } from '@/builders/env';
 import logger from '@/options/logger';
 import { CN_MIRROR_ENV, isCnMirrorEnabled } from '@/utils/mirror';
@@ -106,6 +107,27 @@ describe('BaseBuilder guards', () => {
     await Promise.all(tempDirs.splice(0).map((dir) => fsExtra.remove(dir)));
   });
 
+  it('keeps abort for Windows and Linux release builds, and unwind for macOS', () => {
+    const original = process.env.CARGO_PROFILE_RELEASE_PANIC;
+    delete process.env.CARGO_PROFILE_RELEASE_PANIC;
+    try {
+      // macOS needs the profile's unwind to hold an exception from WebKit.
+      expect(getPanicStrategyEnvironment('darwin')).toEqual({});
+      for (const platform of ['win32', 'linux'] as const) {
+        expect(getPanicStrategyEnvironment(platform)).toEqual({
+          CARGO_PROFILE_RELEASE_PANIC: 'abort',
+        });
+      }
+      // A value the user set is theirs to keep.
+      process.env.CARGO_PROFILE_RELEASE_PANIC = 'unwind';
+      expect(getPanicStrategyEnvironment('win32')).toEqual({});
+    } finally {
+      if (original === undefined)
+        delete process.env.CARGO_PROFILE_RELEASE_PANIC;
+      else process.env.CARGO_PROFILE_RELEASE_PANIC = original;
+    }
+  });
+
   it('prepends /usr/bin to PATH for macOS build environment', () => {
     const originalPath = process.env.PATH;
     process.env.PATH = '/opt/homebrew/bin:/usr/local/bin';
@@ -163,16 +185,20 @@ describe('BaseBuilder guards', () => {
   it('uses official npm registry by default', () => {
     const command = getInstallCommand('pnpm', false);
 
-    expect(command).toContain('pnpm install');
-    expect(command).not.toContain('registry.npmmirror.com');
+    expect(command).toEqual({ executable: 'pnpm', args: ['install'] });
   });
 
   it('uses npmmirror only when CN mirror is enabled', () => {
     const command = getInstallCommand('npm', true);
 
-    expect(command).toContain(
-      'npm install --registry=https://registry.npmmirror.com --legacy-peer-deps',
-    );
+    expect(command).toEqual({
+      executable: 'npm',
+      args: [
+        'install',
+        '--registry=https://registry.npmmirror.com',
+        '--legacy-peer-deps',
+      ],
+    });
   });
 
   it('uses pnpm when the installed major matches the pinned package manager', async () => {
@@ -302,11 +328,43 @@ describe('BaseBuilder guards', () => {
     } as any);
 
     const command = (builder as any).getBuildCommand('pnpm');
-    const normalizedCommand = command.replace(/\\/g, '/');
+    const normalizedCommand = command.args.join(' ').replace(/\\/g, '/');
 
     expect(normalizedCommand).toContain('src-tauri/.pake/tauri.conf.json');
-    expect(command).toContain('--features cli-build');
+    expect(command.args).toContain('--features');
+    expect(
+      command.args.find((arg: string) => arg.startsWith('cli-build')),
+    ).toBeTruthy();
   });
+
+  it.each(['npm', 'pnpm'])(
+    'preserves build arguments for %s',
+    (packageManager) => {
+      const builder = new TestBuilder({ debug: true } as any);
+      const configPath = path.join(
+        'config with spaces',
+        '$(printf untouched).json',
+      );
+      const command = (builder as any).buildBaseCommand(
+        packageManager,
+        configPath,
+        'aarch64-apple-darwin',
+      );
+      expect(command.executable).toBe(packageManager);
+      expect(command.args.slice(0, packageManager === 'npm' ? 3 : 2)).toEqual(
+        packageManager === 'npm'
+          ? ['run', 'build:debug', '--']
+          : ['run', 'build:debug'],
+      );
+      const configIndex = command.args.indexOf('-c');
+      expect(command.args[configIndex + 1]).toBe(configPath);
+      expect(command.args.slice(configIndex + 2, configIndex + 5)).toEqual([
+        '--target',
+        'aarch64-apple-darwin',
+        '--verbose',
+      ]);
+    },
+  );
 
   it('copies Windows build artifacts from CARGO_TARGET_DIR when it is set', () => {
     const cargoTargetDir = path.join(process.cwd(), '.short-cargo-target');
@@ -358,5 +416,25 @@ describe('BaseBuilder guards', () => {
     expect(buildScript).toContain(
       'cargo:rerun-if-changed=.pake/tauri.conf.json',
     );
+  });
+
+  it('enables macos-proxy on macOS 14+ without CJS require', () => {
+    const builder = new TestBuilder({ debug: false } as any);
+    const releaseSpy = vi.spyOn(os, 'release');
+
+    releaseSpy.mockReturnValue('23.6.0');
+    expect((builder as any).getMacOSMajorVersion()).toBe(23);
+    if (process.platform === 'darwin') {
+      expect((builder as any).getBuildFeatures()).toEqual([
+        'cli-build',
+        'macos-proxy',
+      ]);
+    }
+
+    releaseSpy.mockReturnValue('22.6.0');
+    expect((builder as any).getMacOSMajorVersion()).toBe(22);
+    if (process.platform === 'darwin') {
+      expect((builder as any).getBuildFeatures()).toEqual(['cli-build']);
+    }
   });
 });
